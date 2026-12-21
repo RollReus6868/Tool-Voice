@@ -1,4 +1,7 @@
-"""OmniVoice (k2-fsa, Apache-2.0) on this computer — free, no API key.
+"""The local engine: OmniVoice (k2-fsa) and, since 3.4, VoxCPM2 (OpenBMB) on this computer — no API key, no fee.
+
+Licences: OmniVoice code Apache-2.0 but its model WEIGHTS are CC-BY-NC (non-commercial, see its model card);
+VoxCPM2 code and weights Apache-2.0 (commercial use allowed). Say so wherever the user picks one.
 
 torch + the model weigh several GB, so they are NOT shipped inside the app.
 The app installs them once, on request, into  <data dir>/omni/ :
@@ -41,6 +44,8 @@ from storage import APP_DIR
 
 DEFAULT_MODEL = "k2-fsa/OmniVoice"
 OMNIVOICE_VERSION = "0.2.1"
+VOX_MODEL = "openbmb/VoxCPM2"
+VOXCPM_VERSION = "2.0.3"
 TORCH_VERSION = "2.8.0"
 PYTHON_VERSION = "3.12"
 UV_VERSION = "0.12.23"
@@ -51,6 +56,7 @@ MODELS_DIR = ROOT / "models"
 VOICES_DIR = ROOT / "voices"
 TOOLS_DIR = ROOT / "tools"
 MARKER = ROOT / "install.json"
+VOX_MARKER = ROOT / "voxcpm.json"      # VoxCPM2 added to env/ (it shares torch + transformers with OmniVoice)
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 LogFn = Callable[[str], None] | None
@@ -160,10 +166,20 @@ GEN_DEFAULTS = {
 }
 PAUSE_DEFAULTS = {          # "Khoảng nghỉ giữa câu" (app side, seconds of silence after each mark)
     "pause_enabled": False, "pause_comma": 0.25, "pause_semicolon": 0.35, "pause_period": 0.5,
-    "pause_ellipsis": 0.7,
+    "pause_ellipsis": 0.7, "pause_paragraph": 0.0,
 }
-EXTRA_DEFAULTS = {"duration": 0.0, "normalize_text": False, **PAUSE_DEFAULTS}   # not generation-config fields
+EXTRA_DEFAULTS = {"duration": 0.0, "normalize_text": False, "seed": 0, **PAUSE_DEFAULTS}   # not generation-config fields
 ALL_DEFAULTS = {**GEN_DEFAULTS, **EXTRA_DEFAULTS}
+# VoxCPM2 settings, saved as "vx_<name>" (defaults of voxcpm 2.0.3)
+VOX_DEFAULTS = {"num_step": 10, "guidance_scale": 2.0, "normalize_text": False, "seed": 0}
+VOX_LANGS = [("Tự động nhận diện", ""), ("English", "en"), ("Español", "es"), ("Tiếng Việt", "vi"),
+             ("中文 (Chinese)", "zh"), ("日本語 (Japanese)", "ja"), ("한국어 (Korean)", "ko"), ("Français", "fr"),
+             ("Deutsch", "de"), ("Português", "pt"), ("Italiano", "it"), ("Русский", "ru"),
+             ("العربية (Arabic)", "ar"), ("Dansk", "da"), ("Nederlands", "nl"), ("Suomi", "fi"),
+             ("Ελληνικά (Greek)", "el"), ("עברית (Hebrew)", "he"), ("Hindi", "hi"),
+             ("Bahasa Indonesia", "id"), ("Khmer", "km"), ("Lào (Lao)", "lo"), ("Bahasa Melayu", "ms"),
+             ("Myanmar (Burmese)", "my"), ("Norsk", "no"), ("Polski", "pl"), ("Kiswahili", "sw"), ("Svenska", "sv"),
+             ("ภาษาไทย (Thai)", "th"), ("Tagalog", "tl"), ("Türkçe", "tr")]
 
 # a run of marks followed by optional closing quotes/brackets, then a space or the end of the text
 _PAUSE_MARK = re.compile(r"(\.{3,}|…|[.,;:!?]+)[\"'”’)\]»]*(?=\s|$)")
@@ -179,7 +195,25 @@ def pause_kind(mark: str) -> str:
     return "semicolon" if set(mark) & set(";:") else "comma"
 
 
-def split_pauses(text: str, options: dict) -> list[tuple[str, float]]:
+def split_pauses(text: str, options: dict, last: bool = True) -> list[tuple[str, float]]:
+    """[(piece, silence after it)]: a blank line gives the paragraph pause, punctuation its own (see _split_marks).
+    `last` = nothing follows this text: no silence at the very end."""
+    gap = float(options.get("pause_paragraph") or 0)
+    paragraphs = [p for p in re.split(r"\n\s*\n", text) if any(ch.isalnum() for ch in p)] if gap > 0 else [text]
+    out: list[tuple[str, float]] = []
+    for i, part in enumerate(paragraphs):
+        pieces = _split_marks(part, options)
+        if pieces and i < len(paragraphs) - 1:
+            pieces[-1] = (pieces[-1][0], gap)
+        elif pieces and not last:                        # something follows: the final mark counts too
+            marks = list(_PAUSE_MARK.finditer(pieces[-1][0]))
+            if marks and marks[-1].end() == len(pieces[-1][0]):
+                pieces[-1] = (pieces[-1][0], float(options.get(f"pause_{pause_kind(marks[-1].group(1))}") or 0))
+        out += pieces
+    return out
+
+
+def _split_marks(text: str, options: dict) -> list[tuple[str, float]]:
     """Cut the text after the punctuation marks that sit INSIDE it -> [(piece, silence after it)].
     The last piece gets 0 (no pause at the very end). A mark whose pause is 0 does not cut; neither do
     "Dr.", "U.S.", "J." (abbreviations, initials) or marks inside "1,000" / "3.5" (no space after)."""
@@ -204,11 +238,17 @@ def split_pauses(text: str, options: dict) -> list[tuple[str, float]]:
     return out
 
 
-def gen_options(config: dict) -> dict:
+def vox_options(config: dict) -> dict:
+    """VoxCPM2's settings; the pauses at punctuation are shared with OmniVoice."""
+    pauses = {k: v for k, v in gen_options(config).items() if k in PAUSE_DEFAULTS}
+    return {**gen_options(config, VOX_DEFAULTS, "vx_"), **pauses}
+
+
+def gen_options(config: dict, defaults: dict | None = None, prefix: str = "ov_") -> dict:
     """Generation settings from the app config, typed like their defaults."""
     out = {}
-    for key, default in ALL_DEFAULTS.items():
-        value = config.get(f"ov_{key}", default)
+    for key, default in (defaults or ALL_DEFAULTS).items():
+        value = config.get(prefix + key, default)
         try:
             out[key] = type(default)(value) if value is not None else default
         except (TypeError, ValueError):
@@ -231,12 +271,29 @@ def tts_request(text: str, out: str, *, language: str = "", prompt: str = "", in
         req["duration"] = duration                      # overrides speed, like model.generate()
     elif speed and abs(float(speed) - 1.0) > 1e-3:
         req["speed"] = round(float(speed), 2)
+    if int(o.get("seed") or 0) > 0:
+        req["seed"] = int(o["seed"])
+    return req
+
+
+def vox_request(text: str, out: str, *, audio: str = "", ref_text: str = "", instruct: str = "",
+                options: dict | None = None) -> dict:
+    """One VoxCPM2 generation. `audio` = the voice's sample; with its transcript the model continues the sample
+    (closest copy), with a style instruction it only borrows the voice."""
+    o = options or {}
+    req = {"cmd": "vox_tts", "text": text, "out": out, "audio": audio or None,
+           "ref_text": (ref_text or "").strip() or None, "instruct": (instruct or "").strip() or None,
+           "num_step": int(o.get("num_step") or VOX_DEFAULTS["num_step"]),
+           "guidance_scale": float(o.get("guidance_scale") or VOX_DEFAULTS["guidance_scale"]),
+           "normalize_text": bool(o.get("normalize_text"))}
+    if int(o.get("seed") or 0) > 0:
+        req["seed"] = int(o["seed"])
     return req
 
 
 # ---------------------------------------------------------------- voices on disk
-def new_voice_id() -> str:
-    return "ov_" + uuid.uuid4().hex[:10]
+def new_voice_id(prefix: str = "ov_") -> str:
+    return prefix + uuid.uuid4().hex[:10]
 
 
 def _voice_file(voice_id: str, ext: str) -> Path:
@@ -342,6 +399,11 @@ def unsupported_reason() -> str:
         return ("OmniVoice cần PyTorch ≥ 2.4, mà PyTorch không còn phát hành cho máy Mac chip Intel. "
                 "Hãy dùng máy Mac chip Apple (M1 trở lên) hoặc Windows.")
     return ""
+
+
+def nvidia_known() -> bool:
+    """False until has_nvidia() has been asked once (it starts a program: not for the UI thread)."""
+    return has_nvidia.cache_info().currsize > 0
 
 
 @functools.lru_cache(maxsize=1)
@@ -554,6 +616,7 @@ def install(log: Callable[[str], None], cancelled: CancelFn = None, progress: Ca
                             "cho PyTorch, OmniVoice và model.")
     log(f"🧩 Cài OmniVoice cho {plan['label']} vào {ROOT} (còn {free_gb:.0f} GB trống).")
     MARKER.unlink(missing_ok=True)
+    had_vox = VOX_MARKER.is_file()
     progress(3)
     uv = str(ensure_uv(log, cancelled))
     shutil.rmtree(ENV_DIR, ignore_errors=True)
@@ -574,15 +637,100 @@ def install(log: Callable[[str], None], cancelled: CancelFn = None, progress: Ca
     if plan["key"] == "cuda" and not info["cuda"]:
         log("⚠ Đã cài bản CUDA nhưng PyTorch không thấy GPU — cập nhật driver NVIDIA; tạm thời sẽ chạy bằng CPU.")
     MARKER.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    if had_vox:                                           # "Cài lại" starts from an empty env: put VoxCPM2 back
+        try:
+            _add_vox(log, cancelled)
+        except CancelledError:
+            raise
+        except ProviderError as exc:
+            log(f"⚠ Chưa cài lại được VoxCPM2 ({str(exc).splitlines()[0]}) — vào trang 💎 VoxCPM2 bấm Cài đặt.")
     shutil.rmtree(ROOT / "cache", ignore_errors=True)     # packages are in env/ now
     progress(100)
     return info
 
 
+# ---- VoxCPM2: a small add-on to the same environment (3.4)
+# voxcpm's own requirements list a web demo and training tools; reading needs only these, and all but einops are
+# there already. --no-deps keeps OmniVoice's versions exactly as they were.
+VOX_NEEDS = ["einops", "librosa", "pydantic", "safetensors", "tqdm", "soundfile", "huggingface-hub", "transformers"]
+_VERIFY_VOX = ("import json, torch, omnivoice; from importlib.metadata import version; from voxcpm import VoxCPM; "
+               "print('VOX_OK ' + json.dumps({'voxcpm': version('voxcpm'), 'torch': torch.__version__}))")
+
+
+def is_vox_installed() -> bool:
+    return fake_mode() or (VOX_MARKER.is_file() and is_installed())
+
+
+def vox_info() -> dict:
+    try:
+        return json.loads(VOX_MARKER.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def vox_commands(uv: str) -> list[tuple[str, list[str]]]:
+    py = str(env_python())
+    return [(f"Cài VoxCPM {VOXCPM_VERSION}",
+             [uv, "pip", "install", "--python", py, "--no-deps", f"voxcpm=={VOXCPM_VERSION}"]),
+            ("Cài thư viện đi kèm", [uv, "pip", "install", "--python", py, *VOX_NEEDS])]
+
+
+def _add_vox(log: Callable[[str], None], cancelled: CancelFn) -> dict:
+    VOX_MARKER.unlink(missing_ok=True)
+    uv = str(ensure_uv(log, cancelled))
+    for what, cmd in vox_commands(uv):
+        log(f"🧩 {what}…")
+        _run_step(cmd, log, cancelled, what)
+    log("🧩 Kiểm tra VoxCPM2…")
+    out = _run_step([str(env_python()), "-W", "ignore", "-c", _VERIFY_VOX], log, cancelled, "Kiểm tra VoxCPM2")
+    m = re.search(r"VOX_OK (\{.*\})", out)
+    if not m:
+        raise ProviderError("VoxCPM2 đã cài nhưng không chạy thử được:\n" + out[-600:])
+    info = {**json.loads(m.group(1)), "at": time.strftime("%Y-%m-%d %H:%M")}
+    VOX_MARKER.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    shutil.rmtree(ROOT / "cache", ignore_errors=True)
+    return info
+
+
+def install_vox(log: Callable[[str], None], cancelled: CancelFn = None, progress: Callable[[int], None] | None = None,
+                hardware: str = "auto") -> dict:
+    """Install the shared engine first when it is not there yet, then add VoxCPM2 to it."""
+    progress = progress or (lambda _v: None)
+    reason = unsupported_reason()
+    if reason:
+        raise ProviderError(reason)
+    if not is_installed():
+        log("🧩 VoxCPM2 dùng chung bộ máy với OmniVoice — cài bộ máy trước.")
+        install(log, cancelled, lambda v: progress(int(v * 0.85)), hardware)
+    ENGINE.stop()
+    progress(88)
+    info = _add_vox(log, cancelled)
+    progress(100)
+    return info
+
+
+def _drop_model(repo: str) -> None:
+    shutil.rmtree(MODELS_DIR / "hub" / ("models--" + repo.replace("/", "--")), ignore_errors=True)
+
+
+def uninstall_vox() -> None:
+    """Remove VoxCPM2 and its weights; the shared engine, OmniVoice and all voices stay."""
+    ENGINE.stop()
+    VOX_MARKER.unlink(missing_ok=True)
+    try:
+        if uv_path().is_file() and env_python().is_file():
+            _run_step([str(uv_path()), "pip", "uninstall", "--python", str(env_python()), "voxcpm"],
+                      lambda _m: None, None, "Gỡ VoxCPM2")
+    except (ProviderError, OSError):
+        pass                                             # the marker is gone: it counts as removed
+    _drop_model(VOX_MODEL)
+
+
 def uninstall(keep_models: bool = False) -> None:
-    """Remove the engine (and the downloaded models). Saved voices stay."""
+    """Remove the engine, VoxCPM2 included (and the downloaded models). Saved voices stay."""
     ENGINE.stop()
     MARKER.unlink(missing_ok=True)
+    VOX_MARKER.unlink(missing_ok=True)
     for name in ("env", "python", "cache", "tools") + (() if keep_models else ("models",)):
         shutil.rmtree(ROOT / name, ignore_errors=True)
 
@@ -595,7 +743,7 @@ def friendly_error(text: str) -> str:
     low = text.lower()
     if "out of memory" in low:
         return ("Hết bộ nhớ GPU/RAM khi tạo giọng. Đóng bớt chương trình khác, giảm “Độ dài mỗi đoạn” "
-                "ở trang OmniVoice hoặc dùng mẫu giọng ngắn hơn (3–10 giây). Chi tiết: " + text[:200])
+                "ở trang OmniVoice hoặc dùng mẫu giọng ngắn hơn (3–10 giây). VoxCPM2 cần khoảng 8 GB VRAM. Chi tiết: " + text[:200])
     if any(k in low for k in ("connectionerror", "connecterror", "proxyerror", "maxretryerror", "localentrynotfound",
                               "offline", "name resolution", "timed out", "couldn't connect", "could not connect")):
         return ("Không tải được model từ HuggingFace — kiểm tra kết nối Internet rồi thử lại "
@@ -629,7 +777,7 @@ class Engine:
     def _start(self) -> None:
         if not is_installed():
             raise ProviderError("Chưa cài bộ máy OmniVoice — mở trang 🌍 OmniVoice và bấm “Cài đặt bộ máy”.")
-        self._log("⏳ Đang khởi động bộ máy OmniVoice…")
+        self._log("⏳ Đang khởi động bộ máy đọc trên máy…")
         self._q = queue.Queue()
         self._tail.clear()
         ROOT.mkdir(parents=True, exist_ok=True)
@@ -731,7 +879,8 @@ class Engine:
                     self._log(str(msg.get("text", "")))
                     continue
                 if msg.get("ok"):
-                    if req.get("cmd") in ("load", "tts", "prompt", "transcribe", "align"):
+                    if req.get("cmd") in ("load", "tts", "prompt", "transcribe", "align", "vox_load", "vox_tts") \
+                            and not req.get("asr_only"):
                         self.model = req.get("model", "")
                     if msg.get("device"):
                         self.device = msg["device"]

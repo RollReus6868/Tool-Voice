@@ -10,7 +10,8 @@ from typing import Any
 from app_info import APP_NAME, APP_VERSION
 
 __all__ = ["APP_NAME", "APP_VERSION", "APP_DIR", "CONFIG_PATH", "VOICES_PATH", "LOG_PATH",
-           "ConfigStore", "VoiceStore", "SecretStore"]
+           "ConfigStore", "VoiceStore", "SecretStore", "PRONUNCIATION_PATH",
+           "load_pronunciation", "save_pronunciation"]
 
 def _data_root() -> Path:
     if os.getenv("APPDATA"):
@@ -24,6 +25,7 @@ APP_DIR = _data_root() / "TTSCloneStudio"
 CONFIG_PATH = APP_DIR / "config.json"
 VOICES_PATH = APP_DIR / "voices.json"
 LOG_PATH = APP_DIR / "app.log"
+PRONUNCIATION_PATH = APP_DIR / "pronunciation.json"
 
 _LOCK = threading.RLock()
 
@@ -85,6 +87,11 @@ DEFAULT_CONFIG = {
     "ui_style": "classic",           # classic | youwee
     "ui_theme": "ocean",             # Youwee colour theme, see theme.YOUWEE_THEMES
     "ov_hardware": "auto",           # OmniVoice install: auto | cuda | cpu   (generation settings: ov_*, see omni.py)
+    # 3.4
+    "loudness": "off",               # off | -14 | -16 | -19  (LUFS, see quality.py)
+    "check_audio": True,             # look for silence / clipping / wrong length after each file
+    "check_words": False,            # Whisper listens again and compares with the text
+    "redo_changed": True,            # "skip existing" still re-reads rows whose text or voice changed
     # 3.3
     "word_timings": True,            # write word timings into the MP3 for CapCut Draft Studio (timings.py)
 }
@@ -126,11 +133,24 @@ class ConfigStore:
             return data
 
 
+_VOICES_CACHE: dict = {"key": None, "voices": []}
+
+
 class VoiceStore:
     def list(self) -> list[dict]:
+        """The library. The file is read again only when it changed (this is called on every key press)."""
         with _LOCK:
-            voices = _load_json(VOICES_PATH, [])
-            return [v for v in voices if isinstance(v, dict)] if isinstance(voices, list) else []
+            try:
+                st = VOICES_PATH.stat()
+                key = (str(VOICES_PATH), st.st_mtime_ns, st.st_size, st.st_ino)
+            except OSError:
+                key = None
+            if key is None or key != _VOICES_CACHE["key"]:
+                voices = _load_json(VOICES_PATH, [])
+                _VOICES_CACHE["voices"] = ([v for v in voices if isinstance(v, dict)]
+                                           if isinstance(voices, list) else [])
+                _VOICES_CACHE["key"] = key
+            return [dict(v) for v in _VOICES_CACHE["voices"]]
 
     def add(self, voice: dict) -> None:
         with _LOCK:
@@ -173,6 +193,20 @@ class VoiceStore:
     def exists(self, provider: str, voice_id: str) -> bool:
         return any(v.get("provider") == provider and v.get("provider_voice_id") == voice_id
                    for v in self.list())
+
+
+def load_pronunciation() -> list[dict]:
+    import speech
+
+    with _LOCK:
+        return speech.clean_entries(_load_json(PRONUNCIATION_PATH, []))
+
+
+def save_pronunciation(entries: list[dict]) -> None:
+    import speech
+
+    with _LOCK:
+        _save_json(PRONUNCIATION_PATH, speech.clean_entries(entries))
 
 
 class SecretStore:

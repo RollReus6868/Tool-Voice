@@ -25,7 +25,20 @@ SAMPLE_RULES = {
     "omnivoice": ({".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm"}, 100 * 1024 * 1024, 2.0, 15.0,
                   "mẫu dài làm chậm và giảm chất lượng clone, nên cắt còn 3–10 giây.",
                   "OmniVoice: WAV/MP3/M4A/FLAC/OGG, tốt nhất 3–10 giây, 1 người nói, cùng ngôn ngữ với văn bản sẽ đọc."),
+    "voxcpm2": ({".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm"}, 100 * 1024 * 1024, 2.0, 30.0,
+                "mẫu dài làm chậm, nên cắt còn 5–15 giây.",
+                "VoxCPM2: WAV/MP3/M4A/FLAC/OGG, tốt nhất 5–15 giây, 1 người nói, rõ, kết thúc ở chỗ nghỉ."),
 }
+
+
+PREVIEW_TEXT = {
+    "vi": "Xin chào! Đây là giọng đọc thử của tôi. Chúc bạn một ngày thật vui vẻ.",
+    "en": "Hello! This is a quick preview of my voice. Have a wonderful day.",
+    "es": "¡Hola! Esta es una breve prueba de mi voz. Que tengas un día maravilloso.",
+}
+DESIGN_TEXT = {"vi": "Xin chào, đây là giọng nói vừa được thiết kế. Bạn thấy giọng này thế nào?",
+               "en": "Hello, this is a freshly designed voice. How does it sound to you?",
+               "es": "Hola, esta es una voz recién diseñada. ¿Qué te parece cómo suena?"}
 
 
 def sample_hint(provider: str) -> str:
@@ -62,6 +75,13 @@ def validate_voice_sample(path: str, provider: str) -> tuple[bool, str]:
     return True, f"✔ Mẫu hợp lệ: {duration:.1f} giây • {size / 1024 / 1024:.2f} MB"
 
 
+_SENTENCE = re.compile(r"[.!?…。！？]+[\"'”’)\]»]*(?:\s+|(?<=[。！？]))")
+_BREAKS = [re.compile(r"\n\s*\n"), re.compile(r"\n"), _SENTENCE, re.compile(r"[;:；：][\"'”’)»]*\s+"),
+           re.compile(r"[,，、][\"'”’)»]*(?:\s+|(?<=[，、]))"), re.compile(r"\s+")]
+_ABBREV_END = re.compile(r"(?:^|[\s(\"“'])(?:mr|mrs|ms|dr|prof|sr|sra|jr|st|vs|no|rev|gen|gov|tp|ths|ts|pgs|gs|bs|[a-z])\.$",
+                         re.I)
+
+
 def split_text(text: str, max_chars: int) -> list[str]:
     """Split text at natural boundaries so every chunk is <= max_chars."""
     text = (text or "").strip()
@@ -72,14 +92,18 @@ def split_text(text: str, max_chars: int) -> list[str]:
 
     chunks: list[str] = []
     rest = text
-    separators = ["\n\n", "\n", ". ", "! ", "? ", "… ", "; ", ": ", ", ", " "]
     while len(rest) > max_chars:
         window = rest[:max_chars]
+        tags = [m.span() for m in re.finditer(r"\[[^\[\]\n]{1,60}(?:\]|$)", window)]
         cut = -1
-        for sep in separators:
-            pos = window.rfind(sep)
-            if pos > max_chars * 0.5:
-                cut = pos + len(sep)
+        for sep in _BREAKS:                      # best kind of break first, as late as possible
+            for m in sep.finditer(window):
+                if m.end() <= max_chars * 0.5 or any(a < m.end() < b for a, b in tags):
+                    continue
+                if sep is _SENTENCE and _ABBREV_END.search(window[:m.start() + 1]):
+                    continue
+                cut = m.end()
+            if cut > 0:
                 break
         if cut <= 0:
             cut = max_chars

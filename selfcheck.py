@@ -87,7 +87,7 @@ def run(window, app) -> None:
         # files the OmniVoice provider and the Youwee style need next to the code
         import omni
 
-        missing = [rel for rel in ("engine/omni_server.py", "assets/omni_langs.tsv",
+        missing = [rel for rel in ("engine/omni_server.py", "engine/vox_engine.py", "assets/omni_langs.tsv",
                                    "assets/fonts/Nunito_400Regular.ttf") if not omni.resource(rel).is_file()]
         report["omni_languages"] = len(omni.languages())
         if missing or report["omni_languages"] < 600:

@@ -15,7 +15,9 @@ Requests ("model" = HuggingFace repo id or a local checkpoint folder, loaded on 
     {"cmd": "align", "model": m, "audio": wav, "text": str}  -> {"words": [[word, start, end]], "seconds": s}
         Whisper word timestamps of a finished file (3.3: CapCut Draft Studio syncs text graphics to them)
     {"cmd": "tts", "model": m, "text": str, "out": wav, "language": str|null, "prompt": file|null,
-     "instruct": str|null, "speed": float?, "duration": float?, "normalize_text": bool, "config": {...}}
+     "instruct": str|null, "speed": float?, "duration": float?, "normalize_text": bool, "seed": int?, "config": {...}}
+    {"cmd": "vox_load" | "vox_tts", ...}     VoxCPM2, see vox_engine.py. Only one of the two models is in memory.
+"transcribe" / "align" with "asr_only": true do not load a voice model for it (3.4).
 
 Only the standard library is imported at the top, so TTS_OMNI_FAKE=1 (tests, CI)
 works with any Python: it writes a tone instead of speech and echoes the request.
@@ -34,7 +36,8 @@ PROTO = sys.stdout.buffer
 sys.stdout = sys.stderr          # stray prints from libraries must not corrupt the protocol
 FAKE = bool(os.environ.get("TTS_OMNI_FAKE"))
 
-STATE: dict = {"model": None, "name": None, "device": None, "prompts": {}}
+STATE: dict = {"model": None, "name": None, "device": None, "prompts": {}, "vox": None, "vox_name": None, "asr": None}
+WHISPER = "openai/whisper-large-v3-turbo"
 
 
 def send(obj: dict) -> None:
@@ -66,6 +69,39 @@ def device_label(torch, device: str) -> str:
     return {"mps": "GPU Apple Silicon", "xpu": "GPU Intel Arc", "cpu": "CPU (chậm hơn GPU nhiều lần)"}[device]
 
 
+def free_gpu() -> None:
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def whisper(req: dict):
+    """The speech-to-text pipeline: OmniVoice's own when that model is in use, otherwise Whisper alone."""
+    if STATE["asr"] is not None:
+        return STATE["asr"]
+    if STATE["model"] is None and (req.get("asr_only") or STATE["vox"] is not None):
+        import torch
+        from transformers import pipeline
+
+        device = pick_device(torch)
+        say("📝 Đang nạp Whisper (lần đầu phải tải ~1,6 GB)…")
+        STATE["asr"] = pipeline("automatic-speech-recognition", model=WHISPER, device=device,
+                                dtype=torch.float16 if device in ("cuda", "xpu") else torch.float32)
+        return STATE["asr"]
+    model = STATE["model"] if req.get("asr_only") else ensure_model(req.get("model"))
+    if getattr(model, "_asr_pipe", None) is None:
+        say("📝 Đang nạp Whisper (lần đầu phải tải ~1,6 GB)…")
+        model.load_asr_model()
+    return model._asr_pipe
+
+
 def ensure_model(name: str):
     name = name or "k2-fsa/OmniVoice"
     if STATE["model"] is not None and STATE["name"] == name:
@@ -76,7 +112,8 @@ def ensure_model(name: str):
     device = pick_device(torch)
     say(f"🧠 Đang nạp model {name} lên {device_label(torch, device)} — lần đầu phải tải model về máy (vài GB), "
         "các lần sau chỉ mất ít giây…")
-    STATE["model"] = None        # free the previous checkpoint first
+    STATE["model"] = STATE["vox"] = None        # free the previous checkpoint first
+    free_gpu()
     STATE["prompts"].clear()
     dtype = torch.float32 if device == "cpu" else torch.float16
     model = OmniVoice.from_pretrained(name, device_map=device, dtype=dtype)
@@ -109,14 +146,15 @@ def do_prompt(req: dict) -> dict:
 
 
 def do_transcribe(req: dict) -> dict:
-    model = ensure_model(req.get("model"))
-    if getattr(model, "_asr_pipe", None) is None:
-        say("📝 Đang nạp Whisper (lần đầu phải tải ~1,6 GB)…")
-        model.load_asr_model()
+    import numpy as np
+
+    pipe = whisper(req)
     # pass samples, not the path: with a path the Whisper pipeline needs an ffmpeg program on PATH
     from omnivoice.utils.audio import load_audio
 
-    return {"text": model.transcribe((load_audio(req["audio"], model.sampling_rate), model.sampling_rate))}
+    wav = np.squeeze(load_audio(req["audio"], 16000)).astype("float32")
+    kw = {"chunk_length_s": 30} if len(wav) > 29 * 16000 else {}
+    return {"text": str(pipe({"array": wav, "sampling_rate": 16000}, **kw)["text"]).strip()}
 
 
 def do_align(req: dict) -> dict:
@@ -124,17 +162,14 @@ def do_align(req: dict) -> dict:
     import numpy as np
     from omnivoice.utils.audio import load_audio
 
-    model = ensure_model(req.get("model"))
-    if getattr(model, "_asr_pipe", None) is None:
-        say("📝 Đang nạp Whisper (lần đầu phải tải ~1,6 GB)…")
-        model.load_asr_model()
+    pipe = whisper(req)
     rate = 16000
     wav = np.squeeze(load_audio(req["audio"], rate)).astype("float32")
     seconds = len(wav) / float(rate)
     kw: dict = {"return_timestamps": "word"}
     if seconds > 29.0:
         kw["chunk_length_s"] = 30          # Whisper hears 30 s at a time; the pipeline stitches the pieces
-    out = model._asr_pipe({"array": wav, "sampling_rate": rate}, **kw)
+    out = pipe({"array": wav, "sampling_rate": rate}, **kw)
     words = []
     for c in out.get("chunks") or []:
         start, end = (list(c.get("timestamp") or ()) + [None, None])[:2]
@@ -161,6 +196,10 @@ def do_tts(req: dict) -> dict:
         kw["duration"] = float(req["duration"])
     elif req.get("speed"):
         kw["speed"] = float(req["speed"])
+    if req.get("seed"):
+        import torch
+
+        torch.manual_seed(int(req["seed"]))
     if req.get("normalize_text"):
         try:
             audio = model.generate(normalize_text=True, **kw)
@@ -174,8 +213,7 @@ def do_tts(req: dict) -> dict:
 
 
 # ---------------------------------------------------------------- fake engine (tests)
-def fake_wav(path: str, seconds: float) -> None:
-    rate = 24000
+def fake_wav(path: str, seconds: float, rate: int = 24000) -> None:
     n = int(rate * seconds)
     with wave.open(path, "wb") as w:
         w.setnchannels(1)
@@ -205,11 +243,14 @@ def fake(req: dict) -> dict:
         step = seconds / len(toks)
         words = [[t, round(i * step, 3), round((i + 1) * step, 3)] for i, t in enumerate(toks)]
         return {"words": words, "seconds": round(seconds, 3), "echo": req}
-    if cmd == "tts":
+    if cmd == "vox_load":
+        say("🧠 (giả lập) nạp VoxCPM2")
+        return {"device": "giả lập"}
+    if cmd in ("tts", "vox_tts"):
         if "LỖI" in req["text"]:
             raise RuntimeError("Giả lập lỗi bộ máy")
         seconds = float(req.get("duration") or max(0.4, min(3.0, len(req["text"]) * 0.03)))
-        fake_wav(req["out"], seconds)
+        fake_wav(req["out"], seconds, 48000 if cmd == "vox_tts" else 24000)
         return {"seconds": seconds, "echo": req}
     raise ValueError(f"unknown cmd {cmd!r}")
 
@@ -231,6 +272,13 @@ def handle(req: dict) -> dict:
         return do_align(req)
     if cmd == "tts":
         return do_tts(req)
+    if cmd in ("vox_load", "vox_tts"):
+        import vox_engine
+
+        if cmd == "vox_load":
+            vox_engine.ensure(req.get("model"))
+            return {"device": STATE["device"]}
+        return vox_engine.tts(req)
     raise ValueError(f"unknown cmd {cmd!r}")
 
 
@@ -243,7 +291,10 @@ def main() -> int:
             req = json.loads(line)
             if req.get("cmd") == "quit":
                 break
-            send({"ok": True, **handle(req)})
+            res = handle(req)
+            if not FAKE and STATE["device"]:
+                res.setdefault("device", STATE["device"])
+            send({"ok": True, **res})
         except BaseException as exc:  # noqa: BLE001 - report everything, keep serving
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
@@ -253,4 +304,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.modules["omni_server"] = sys.modules["__main__"]      # vox_engine shares this module's STATE and pipe
     sys.exit(main())

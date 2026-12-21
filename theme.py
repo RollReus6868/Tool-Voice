@@ -36,8 +36,8 @@ STATUS_COLORS = {
               "running": "#0e7490", "skipped": "#b45309", "stopped": "#5b6580", "pending": "#5b6580"},
 }
 
-PROVIDER_ACCENT = {"Inworld": "teal", "OmniVoice": "violet"}
-PROVIDER_ICON = {"Inworld": "🌊", "OmniVoice": "🌍"}
+PROVIDER_ACCENT = {"Inworld": "teal", "OmniVoice": "violet", "VoxCPM2": "cyan"}
+PROVIDER_ICON = {"Inworld": "🌊", "OmniVoice": "🌍", "VoxCPM2": "💎"}
 
 # Log colours are mid-tones so old lines stay readable after a theme switch.
 LOG_COLORS = {"ok": "#10b981", "error": "#ef4444", "warn": "#f59e0b", "info": "#3b82f6", "time": "#8a93aa"}
@@ -212,7 +212,7 @@ QSplitter::handle {{ background: transparent; }}
 
 /* ---------- log ---------- */
 QFrame#LogCard {{ background: {p['surface']}; border: 1px solid {p['border']}; border-radius: 14px; }}
-QTextEdit#Log {{ background: {p['input']}; border: 1px solid {p['border']}; border-radius: 10px;
+QPlainTextEdit#Log {{ background: {p['input']}; border: 1px solid {p['border']}; border-radius: 10px;
     font-family: "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace; font-size: 9pt; }}
 QStatusBar {{ background: {p['surface']}; color: {p['muted']}; border-top: 1px solid {p['border']}; }}
 QStatusBar QLabel {{ background: transparent; color: {p['muted']}; padding: 0 8px; }}
@@ -452,6 +452,7 @@ QTableWidget, QTableView, QListWidget {{
     selection-color: {p['text']}; outline: 0;
 }}
 QTableWidget::item {{ padding: 4px 6px; }}
+QHeaderView {{ background: {p['muted_bg']}; border: none; }}
 QHeaderView::section {{
     background: {rgba(p['muted_bg'], 150)}; color: {p['muted']}; border: none; border-bottom: 1px solid {p['border']};
     padding: 8px 6px; font-weight: 800;
@@ -478,7 +479,7 @@ QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QSplitter::handle {{ background: transparent; }}
 
 /* ---------- log / misc ---------- */
-QTextEdit#Log {{ background: {rgba(p['bg'], 120)}; border: 1px solid {line}; border-radius: 10px;
+QPlainTextEdit#Log {{ background: {rgba(p['bg'], 120)}; border: 1px solid {line}; border-radius: 10px;
     font-family: "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace; font-size: 9pt; }}
 QStatusBar {{ background: transparent; color: {p['muted']}; }}
 QStatusBar QLabel {{ background: transparent; color: {p['muted']}; padding: 0 8px; }}

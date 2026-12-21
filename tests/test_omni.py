@@ -73,8 +73,8 @@ class CatalogueTests(unittest.TestCase):
         self.assertEqual(providers.normalize_language("OmniVoice", None), "")
 
     def test_providers_catalogue_has_no_minimax(self):
-        self.assertEqual(providers.PROVIDERS, ["Inworld", "OmniVoice"])
-        self.assertEqual(set(providers.MODELS), {"Inworld", "OmniVoice"})
+        self.assertEqual(providers.PROVIDERS, ["Inworld", "OmniVoice", "VoxCPM2"])
+        self.assertEqual(set(providers.MODELS), {"Inworld", "OmniVoice", "VoxCPM2"})
         self.assertFalse(hasattr(providers, "MiniMaxProvider"))
         with self.assertRaises(providers.ProviderError):
             providers.build_provider("MiniMax", {"minimax_api_key": "k"}, {})
@@ -427,7 +427,7 @@ class ProviderTests(unittest.TestCase):
 
         omni.delete_voice(vid)
         with self.assertRaises(providers.ProviderError) as cm:
-            p.synth_chunk("a", vid, model="", speed=1, language="")
+            p.synthesize("a", vid, out)
         self.assertIn("Không tìm thấy dữ liệu", str(cm.exception))
 
     def test_failed_clone_leaves_no_files(self):

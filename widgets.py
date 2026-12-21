@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPen, QRadialGradient
+from PyQt6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap, QRadialGradient
 from PyQt6.QtWidgets import (
     QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolTip, QVBoxLayout, QWidget,
 )
@@ -54,16 +54,29 @@ class GlowBackground(QWidget):
         super().__init__(parent)
         self._bg: str | None = None
         self._glows: list[str] = []
+        self._cache: QPixmap | None = None      # the three gradients are drawn once per size, not on every repaint
 
     def set_glow(self, bg: str | None, colors: list[str] | None = None) -> None:
         self._bg, self._glows = bg, list(colors or [])
+        self._cache = None
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, bg is None)
         self.update()
 
     def paintEvent(self, e):
         if self._bg is None:
             return super().paintEvent(e)
+        ratio = self.devicePixelRatioF()
+        size = self.size() * ratio
+        if self._cache is None or self._cache.size() != size:
+            self._cache = QPixmap(size)
+            self._cache.setDevicePixelRatio(ratio)
+            self._draw(QPainter(self._cache))
         p = QPainter(self)
+        p.setClipRect(e.rect())
+        p.drawPixmap(0, 0, self._cache)
+        p.end()
+
+    def _draw(self, p):
         p.fillRect(self.rect(), QColor(self._bg))
         w, h = self.width(), self.height()
         spots = [(0.10 * w, -0.10 * h, 0.75 * w, 46), (0.92 * w, 0.08 * h, 0.60 * w, 38), (0.50 * w, 1.05 * h, 0.55 * w, 32)]

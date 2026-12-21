@@ -1,21 +1,31 @@
-## TTS Clone Studio 3.3.0
+## TTS Clone Studio 3.4.0
 
-### Mới: ⏱ Ghi mốc thời gian từng từ vào MP3 (cho CapCut Draft Studio)
-Mỗi file MP3 tạo ra giờ mang theo **mốc thời gian chính xác của từng từ** được đọc. CapCut Draft Studio 0.6.3+ đọc mốc này để đồ họa chữ hiện **đúng lúc giọng nói tới** thay vì ước lượng (bản trước có thể lệch 0,5–1 giây ở câu dài).
+### Mới
+- **📖 Từ điển phát âm:** dạy app đọc đúng tên riêng, từ khó một lần, dùng cho mọi giọng (Inworld, OmniVoice, VoxCPM2). Có thể đặt riêng theo ngôn ngữ, theo giọng, theo từ đứng trước/sau; nhập/xuất Excel. Sửa một chỗ: viết `[[cách đọc]]` ngay trong văn bản.
+- **💎 VoxCPM2:** model chạy trên máy, miễn phí, **được dùng thương mại** (Apache-2.0), âm thanh 48 kHz, 30 ngôn ngữ (có Anh, Tây Ban Nha, Việt). Clone giọng và tạo giọng bằng lời mô tả. Dùng chung bộ máy đã cài của OmniVoice nên cài thêm chỉ khoảng 1 phút; model khoảng 5 GB tải ở lần đọc đầu; nên có card NVIDIA khoảng 8 GB VRAM.
+- **🔁 Chỉ đọc lại dòng đã sửa:** sửa vài dòng trong Excel rồi chạy lại, app chỉ đọc lại những dòng đó (nhận ra cả khi đổi giọng, model, tốc độ, cách phát âm).
+- **🩺 Tự kiểm tra âm thanh:** đánh dấu dòng có khoảng lặng dài, vỡ tiếng, quá ngắn/dài so với văn bản, to nhỏ khác thường. Tùy chọn **🔎 Whisper so lời đọc với văn bản** báo chỗ đọc thừa, thiếu chữ.
+- **🎲 Đọc lại dòng chọn** và **⚠ Chọn dòng cần nghe lại**; nháy đúp vào dòng để nghe.
+- **🎚 Cân âm lượng:** −14 (YouTube), −16, −19 LUFS. Mặc định tắt.
+- **🎤 Cột giọng / ⚡ cột tốc độ** trong Excel: mỗi dòng một nhân vật.
+- **⏸ `[pause 1.5s]`**, `[slow]…[/slow]`, `[fast]…[/fast]` trong văn bản và Excel, dùng được với mọi giọng.
+- **🎲 Seed** cho OmniVoice và VoxCPM2: đọc lại ra đúng bản đã ưng (số seed ghi trong Nhật ký).
+- Khoảng nghỉ giữa câu: thêm mục **sang đoạn mới**, và nghe đúng bằng số giây đã đặt (trước đây dài hơn tới 0,2 giây).
 
-- **Inworld:** máy chủ Inworld trả sẵn mốc cùng lúc đọc — **không tốn thêm phí**, chỉ chậm thêm rất ít. Văn bản dài được chia đoạn thì mốc vẫn được nối đúng giờ.
-- **OmniVoice:** Whisper (đã có trong bộ máy) nghe lại file vừa tạo để lấy mốc — mỗi file chậm thêm vài giây; lần đầu phải tải model Whisper ~1,6 GB. Nếu Whisper lỗi, file giọng vẫn được tạo bình thường (chỉ không có mốc).
-- Mốc nằm **ngay trong file MP3**, âm thanh không bị đổi chút nào. Chép MP3 vào thư mục `Audio/` của CapCut Draft Studio như mọi khi là đủ — không có file phụ nào phải nhớ chép theo.
-- Bật/tắt: ô **⏱ Ghi mốc thời gian từng từ vào MP3** ở trang 📊 Hàng loạt (hoặc **⏱ Ghi mốc từng từ** ở trang 🗣 Đọc văn bản). Mặc định **bật**.
-- Bảng kết quả hàng loạt có thêm dấu ⏱ ở dòng đã ghi mốc.
-- Model Inworld nào không hỗ trợ mốc thì app tự đọc bình thường và báo trong nhật ký.
+### Mượt hơn
+- File Excel lớn không còn làm đứng cửa sổ: đổi cột / tải lại / bấm Chạy với 3.000 dòng từ hơn 80 giây còn khoảng 0,2 giây.
+- Gõ văn bản dài, nhật ký, trang Mức dùng và kiểu giao diện Youwee đều nhẹ hơn.
 
-File giọng tạo bằng bản cũ không có mốc: CapCut Draft Studio vẫn chạy kiểu ước lượng. Muốn khớp chính xác cho video đang làm thì tạo lại giọng bằng bản 3.3.0.
+### Sửa lỗi
+- Số STT và tiêu đề bảng khó đọc ở giao diện tối.
+- Gộp các file khác định dạng âm thanh không còn sai tốc độ.
+
+**Giấy phép model:** OmniVoice (phần model) là CC-BY-NC — chỉ dùng phi thương mại. Video có kiếm tiền nên dùng VoxCPM2 hoặc Inworld.
 
 ### Tải bản nào?
 | Máy | File |
 |---|---|
-| Windows (khuyên dùng) | `TTSCloneStudio-3.3.0-windows-setup.exe` |
-| Windows, không muốn cài | `TTSCloneStudio-3.3.0-windows-portable.exe` |
+| Windows (khuyên dùng) | `TTSCloneStudio-3.4.0-windows-setup.exe` |
+| Windows, không muốn cài | `TTSCloneStudio-3.4.0-windows-portable.exe` |
 
-Bản 3.3.0 **chỉ có Windows**; máy Mac tiếp tục dùng 3.1.0. Windows đang dùng bản 2.1 trở lên thì không cần tải: app sẽ hiện nút **⬆ Có bản mới** và tự cài.
+Bản 3.4.0 **chỉ có Windows**; máy Mac tiếp tục dùng 3.1.0. Windows đang dùng bản 2.1 trở lên thì không cần tải: app sẽ hiện nút **⬆ Có bản mới** và tự cài.

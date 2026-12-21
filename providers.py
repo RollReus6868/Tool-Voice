@@ -12,26 +12,33 @@ from typing import Callable
 import requests
 
 import omni
+import speech
 import timings
-from media import merge_audio_files, probe_duration, to_wav, wav_to_mp3
+from media import change_tempo, merge_audio_files, probe_duration, to_wav, wav_to_mp3
 from omni import CancelledError, ProviderError   # defined in omni.py; re-exported for the rest of the app
+from quality import quiet_edges
 from utils import split_text
 
 LogFn = Callable[[str], None] | None
 CancelFn = Callable[[], bool] | None
 
 # ---------------------------------------------------------------- catalogues
-PROVIDERS = ["Inworld", "OmniVoice"]
-FREE_PROVIDERS = {"OmniVoice"}          # run on this computer: no API key, no per-character fee
+PROVIDERS = ["Inworld", "OmniVoice", "VoxCPM2"]
+FREE_PROVIDERS = {"OmniVoice", "VoxCPM2"}   # run on this computer: no API key, no per-character fee
+LICENSE_NOTE = {
+    "OmniVoice": "Trọng số model OmniVoice theo giấy phép CC-BY-NC: chỉ dùng phi thương mại.",
+    "VoxCPM2": "VoxCPM2 theo giấy phép Apache-2.0: được dùng cho mục đích thương mại.",
+}
 
 MODELS = {
     # first entry = default (fast and cheapest per character)
     "Inworld": ["inworld-tts-2-flash", "inworld-tts-2", "inworld-tts-1.5-max", "inworld-tts-1.5-mini"],
     # a HuggingFace repo id, or the folder of a checkpoint on this computer (the box is editable)
     "OmniVoice": [omni.DEFAULT_MODEL],
+    "VoxCPM2": [omni.VOX_MODEL],
 }
 
-SPEED_RANGE = {"Inworld": (0.5, 1.5), "OmniVoice": (0.5, 1.5)}
+SPEED_RANGE = {"Inworld": (0.5, 1.5), "OmniVoice": (0.5, 1.5), "VoxCPM2": (0.5, 1.5)}
 
 # Inworld "Delivery" (the Playground slider). inworld-tts-2 reads deliveryMode;
 # older/flash models read temperature instead (each model ignores the other field).
@@ -48,6 +55,7 @@ LANGUAGES = {
         ("Deutsch", "de-DE"), ("Português", "pt-BR"), ("Русский", "ru-RU"),
     ],
     "OmniVoice": omni.languages(),
+    "VoxCPM2": omni.VOX_LANGS,
 }
 
 _LEGACY_INWORLD = {"AUTO": "", "EN_US": "en-US", "VI_VN": "vi-VN", "ES_ES": "es-ES",
@@ -104,6 +112,8 @@ class BaseProvider:
         self.want_timings = False    # ask for / compute them
         self.word_timings: list | None = None   # [[word, start, end]] of the last synthesize()
         self.timings_engine = ""
+        self.lexicon_entries: list = []         # 3.4: pronunciation dictionary (speech.py)
+        self.prepared = speech.Prepared("", "")
         self._chunk_words: list | None = None   # set by synth_chunk when the API returned timings
 
     def _check_cancel(self):
@@ -170,12 +180,35 @@ class BaseProvider:
     def list_voices(self) -> list[dict]:
         raise NotImplementedError
 
-    def synthesize(self, text: str, voice_id: str, output_path: str, *, model: str,
-                   speed: float = 1.0, language: str = "", options: dict | None = None) -> str:
-        chunks = split_text(text, self.max_chars)
-        if not chunks:
-            raise ProviderError("Nội dung văn bản trống.")
+    def synthesize(self, text: str, voice_id: str, output_path: str, *, model: str = "", speed: float = 1.0,
+                   language: str = "", options: dict | None = None) -> str:
+        """Read `text` into the MP3 `output_path`: dictionary -> [pause]/speed tags -> requests -> one file."""
+        lexicon = speech.lexicon_for(self.lexicon_entries, language, voice_id)
+        self.prepared = prepared = speech.prepare(text, lexicon)
+        if prepared.changes:
+            self.log(f"   📖 Từ điển phát âm: đổi cách đọc {len(prepared.changes)} chỗ")
+        if lexicon.skipped_in(text):
+            self.log("⚠ Từ điển có mục dành riêng cho một ngôn ngữ, nhưng giọng này để “Tự động nhận diện” nên mục đó "
+                     "không được dùng. Đặt mục đó là “Mọi ngôn ngữ”, hoặc chọn ngôn ngữ khi tạo giọng.")
         self.word_timings = None
+        words = self._read(prepared.spoken, voice_id, output_path, model=model, speed=speed, language=language,
+                           options=options or {})
+        if words:
+            self.word_timings = speech.restore_words(words, prepared)
+        return output_path
+
+    def _pieces(self, text: str, options: dict) -> list[speech.Piece]:
+        return speech.plan(text)
+
+    def _read(self, text, voice_id, output_path, *, model, speed, language, options) -> list | None:
+        """Returns the word timings when the provider gives them."""
+        pieces = self._pieces(text, options)
+        if not any(p.text for p in pieces):
+            raise ProviderError("Nội dung văn bản trống.")
+        if len(pieces) > 1 or pieces[0].pause or pieces[0].speed != 1.0:
+            return self._read_pieces(pieces, voice_id, output_path, model=model, speed=speed, language=language,
+                                     options=options)
+        chunks = split_text(pieces[0].text, self.max_chars)
         words: list | None = [] if self.want_timings else None
         offset = 0.0
         with tempfile.TemporaryDirectory(prefix="tts_parts_") as td:
@@ -184,27 +217,109 @@ class BaseProvider:
                 self._check_cancel()
                 if len(chunks) > 1:
                     self.log(f"   ↳ {self.name}: đoạn {index}/{len(chunks)} ({len(chunk)} ký tự)")
-                self._chunk_words = None
-                audio = self.synth_chunk(chunk, voice_id, model=model, speed=speed, language=language,
-                                         options=options)
-                if not audio:
-                    raise ProviderError("API trả về audio rỗng.")
-                part = Path(td) / f"part_{index:04d}.mp3"
-                part.write_bytes(audio)
-                parts.append(str(part))
+                part = str(Path(td) / f"part_{index:04d}.mp3")
+                self._chunk_mp3(chunk, voice_id, part, model=model, speed=speed, language=language, options=options)
+                parts.append(part)
                 if words is not None:
                     if not self._chunk_words:
                         words = None             # one chunk without timings: none for the file
                     else:
                         words += timings.shift(self._chunk_words, offset)
                         if len(chunks) > 1:
-                            offset += probe_duration(str(part)) or 0.0
-            tmp_out = output_path + ".part"
-            merge_audio_files(parts, tmp_out)
-            os.replace(tmp_out, output_path)
-        if words:
-            self.word_timings = words
-        return output_path
+                            offset += probe_duration(part) or 0.0
+            tmp_out = f"{output_path}.part.mp3"      # keeps an .mp3 name: ffmpeg picks the format by it
+            try:
+                merge_audio_files(parts, tmp_out)
+                os.replace(tmp_out, output_path)
+            finally:
+                Path(tmp_out).unlink(missing_ok=True)
+        return words
+
+    def _chunk_mp3(self, chunk: str, voice_id: str, path: str, **kw) -> None:
+        self._chunk_words = None
+        audio = self.synth_chunk(chunk, voice_id, **kw)
+        if not audio:
+            raise ProviderError("API trả về audio rỗng.")
+        Path(path).write_bytes(audio)
+
+    # -- several pieces with silence between them: joined as WAV, encoded once
+    piece_pad = 0.0                 # silence at both ends of the file
+
+    def _piece_wav(self, chunk: str, voice_id: str, wav: str, **kw) -> None:
+        """One request -> WAV (and self._chunk_words when the provider gives timings)."""
+        mp3 = wav[:-4] + ".mp3"
+        self._chunk_mp3(chunk, voice_id, mp3, **kw)
+        to_wav(mp3, wav, rate=44100)
+
+    def _read_pieces(self, pieces, voice_id, output_path, *, model, speed, language, options) -> list | None:
+        """The silence heard between two pieces is the chosen one: what the voice already leaves at the
+        edges is counted in, and cut when it is longer than wanted."""
+        segs = []
+        for p in pieces:
+            chunks = split_text(p.text, self.max_chars) or [""]
+            # pause None = the same passage goes on in the next request
+            segs += [(c, p.pause if i == len(chunks) - 1 else None, p.speed) for i, c in enumerate(chunks)]
+        paused = any(p for _c, p, _s in segs)
+        if paused and len(segs) > 1:
+            self.log(f"   ⏸ {self.name}: {len(segs)} cụm, có khoảng nghỉ")
+        words: list | None = [] if self.want_timings else None
+        with tempfile.TemporaryDirectory(prefix="tts_pause_") as td:
+            joined, out, first = str(Path(td) / "all.wav"), None, None
+            owed = self.piece_pad                    # silence still to write before the next piece
+            exact = False                            # True: `owed` is a chosen pause, count natural silence in
+            written = 0                              # frames in the file so far
+            try:
+                for index, (chunk, pause, mult) in enumerate(segs, 1):
+                    if not chunk:                    # a [pause] at the very start
+                        owed += pause or 0.0
+                        continue
+                    self._check_cancel()
+                    if len(segs) > 1:
+                        self.log(f"   ↳ {self.name}: {'cụm' if paused else 'đoạn'} {index}/{len(segs)} — {chunk[:40]}"
+                                 + (f" ⏸ {pause:g}s" if pause else ""))
+                    wav = str(Path(td) / f"p{index:04d}.wav")
+                    self._chunk_words = None
+                    self._piece_wav(chunk, voice_id, wav, model=model, speed=float(speed or 1.0) * mult,
+                                    language=language, options=options)
+                    with wave.open(wav, "rb") as src:
+                        params, frames = src.getparams(), src.readframes(src.getnframes())
+                    Path(wav).unlink(missing_ok=True)
+                    if out is None:
+                        first = params
+                        out = wave.open(joined, "wb")
+                        out.setparams(params)
+                    elif params[:3] != first[:3]:
+                        raise ProviderError("Các đoạn audio khác định dạng — không ghép được.")
+                    size = first.nchannels * first.sampwidth
+                    lead, tail = quiet_edges(frames, params) if exact or pause else (0.0, 0.0)
+                    skip = 0.0
+                    if exact and lead > max(owed, 0.03):         # more natural silence than wanted
+                        skip = lead - max(owed, 0.03)
+                        frames = frames[int(skip * first.framerate) * size:]
+                    gap = _silence(first, owed - (lead - skip) if exact else owed)
+                    written += len(gap) // size
+                    out.writeframes(gap)
+                    if words is not None:
+                        words = words + [[w, max(0.0, s), max(0.0, e)] for w, s, e in
+                                         timings.shift(self._chunk_words, written / first.framerate - skip)] \
+                            if self._chunk_words else None
+                    owed, exact = 0.0, False
+                    if pause:
+                        cut = max(0.0, tail - max(pause - 0.03, 0.03))
+                        if cut:
+                            frames = frames[:len(frames) - int(cut * first.framerate) * size]
+                        owed, exact = max(0.0, pause - (tail - cut)), True
+                    written += len(frames) // size
+                    out.writeframes(frames)
+                out.writeframes(_silence(first, owed + self.piece_pad))
+            finally:
+                if out is not None:
+                    out.close()
+            mp3 = str(Path(td) / "all.mp3")
+            wav_to_mp3(joined, mp3)
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(mp3, output_path)
+        return words or None
 
 
 # ---------------------------------------------------------------- Inworld
@@ -350,13 +465,12 @@ class InworldProvider(BaseProvider):
         return out
 
 
-# ---------------------------------------------------------------- OmniVoice (free, on this computer)
-class OmniVoiceProvider(BaseProvider):
-    """Talks to the local OmniVoice engine (omni.py). A library voice is a saved
-    voice-clone prompt, so the same voice comes back for every row of a batch."""
+# ---------------------------------------------------------------- the two models on this computer
+class LocalProvider(BaseProvider):
+    """What OmniVoice and VoxCPM2 share: the engine process (omni.py), pauses at punctuation, samples,
+    word timings by Whisper."""
 
-    name = "OmniVoice"
-    max_chars = 500   # short requests = steady progress and a quick stop; the engine joins them seamlessly
+    default_model = ""
 
     def __init__(self, config: dict | None = None, log: LogFn = None, cancel: CancelFn = None) -> None:
         super().__init__("", "", log, cancel)
@@ -366,13 +480,34 @@ class OmniVoiceProvider(BaseProvider):
         self._checked_samples: set[str] = set()
 
     def _ask(self, req: dict, model: str = "") -> dict:
-        req["model"] = (model or "").strip() or omni.DEFAULT_MODEL
+        req["model"] = (model or "").strip() or self.default_model
         return omni.ENGINE.request(req, log=self.log, cancel=self.cancel)
 
-    def clone_voice(self, sample_path, display_name, language="", denoise=False, ref_text: str = "",
-                    model: str = "") -> str:
-        """Encode the sample once into a reusable prompt. Empty ref_text = Whisper writes it."""
-        voice_id = omni.new_voice_id()
+    def _pieces(self, text, options):
+        if float(options.get("duration") or 0) > 0:      # one request of a fixed length: nothing may be cut
+            if speech.has_marks(text):
+                self.log("⚠ Đang ép Thời lượng nên các thẻ [pause] / [slow] / [fast] không được áp dụng.")
+                text = speech.drop_marks(text)
+            return [speech.Piece(text.strip())]
+        if options.get("pause_enabled"):
+            return speech.plan(text, lambda run, last: omni.split_pauses(run, options, last))
+        return speech.plan(text)
+
+    def _read(self, text, voice_id, output_path, *, model, speed, language, options) -> list | None:
+        self._warn_cut_sample(voice_id)
+        pieces = self._pieces(text, options)
+        if not any(p.text for p in pieces):
+            raise ProviderError("Nội dung văn bản trống.")
+        want, self.want_timings = self.want_timings, False    # Whisper listens to the finished file instead
+        try:
+            self._read_pieces(pieces, voice_id, output_path, model=model, speed=speed, language=language,
+                              options=options)
+        finally:
+            self.want_timings = want
+        return self._align(output_path, text, model) if want else None
+
+    def _prepare_sample(self, sample_path, voice_id: str, ref_text: str) -> str:
+        """Sample -> voices/<id>.wav, ending in a pause. Returns the transcript that still fits ('' = unknown)."""
         wav = omni.voice_wav(voice_id)
         self.log("🎚 Đang chuẩn bị file mẫu (WAV 24 kHz)…")
         to_wav(sample_path, str(wav))
@@ -386,50 +521,17 @@ class OmniVoiceProvider(BaseProvider):
             else:
                 self.log("⚠ File mẫu dừng giữa lúc đang nói và không có chỗ nghỉ để cắt — giọng có thể đọc thêm "
                          "tiếng cuối mẫu ở đầu mỗi câu. Nên chọn mẫu kết thúc bằng một khoảng lặng.")
-        if not ref_text.strip():
-            self.log("📝 Chưa có lời thoại của mẫu — OmniVoice tự chép lại bằng Whisper "
-                     "(lần đầu phải tải model Whisper ~1,6 GB)…")
-        try:
-            res = self._ask({"cmd": "prompt", "audio": str(wav), "ref_text": ref_text.strip() or None,
-                             "preprocess": bool(self.config.get("ov_preprocess_prompt", True)),
-                             "out": str(omni.voice_prompt(voice_id))}, model)
-        except BaseException:
-            omni.delete_voice(voice_id)
-            raise
-        self.last_ref_text = res.get("ref_text") or ref_text.strip()
-        return voice_id
+        return ref_text.strip()
 
     def transcribe(self, sample_path: str, model: str = "") -> str:
         with tempfile.TemporaryDirectory(prefix="tts_omni_") as td:
             wav = str(Path(td) / "ref.wav")
             to_wav(sample_path, wav)
-            return self._ask({"cmd": "transcribe", "audio": wav}, model).get("text", "")
+            return self._ask({"cmd": "transcribe", "audio": wav, **self._asr}, model).get("text", "")
 
-    def design(self, text: str, instruct: str, output_wav: str, *, language: str = "", model: str = "",
-               options: dict | None = None) -> str:
-        """Voice Design / Auto Voice: no reference, the engine invents a voice matching `instruct`."""
-        self._ask(omni.tts_request(text, output_wav, language=language, instruct=instruct, options=options), model)
-        return output_wav
+    _asr: dict = {}                  # extra fields of a Whisper request
 
-    def synthesize(self, text, voice_id, output_path, *, model="", speed=1.0, language="", options=None) -> str:
-        o = options or {}
-        self._warn_cut_sample(voice_id)
-        # a fixed duration applies to one request, so the text must not be split by the app then
-        fixed = float(o.get("duration") or 0) > 0
-        self.max_chars = 10 ** 9 if fixed else type(self).max_chars
-        pieces = omni.split_pauses(text, o) if o.get("pause_enabled") and not fixed else []
-        if len(pieces) > 1:
-            out = self._synthesize_paused(pieces, voice_id, output_path, model=model, speed=speed,
-                                          language=language, options=o)
-        else:
-            out = super().synthesize(text, voice_id, output_path, model=model, speed=speed, language=language,
-                                     options=options)
-        self.word_timings = None
-        if self.want_timings:
-            self._align(out, text, model)
-        return out
-
-    def _align(self, audio_path: str, text: str, model: str) -> None:
+    def _align(self, audio_path: str, text: str, model: str) -> list | None:
         """Word timings by Whisper. Never fails the row: without them CapCut Draft Studio estimates."""
         try:
             self._check_cancel()
@@ -437,7 +539,7 @@ class OmniVoiceProvider(BaseProvider):
             with tempfile.TemporaryDirectory(prefix="tts_align_") as td:
                 wav = str(Path(td) / "a.wav")
                 to_wav(audio_path, wav, rate=16000)
-                res = self._ask({"cmd": "align", "audio": wav, "text": text}, model)
+                res = self._ask({"cmd": "align", "audio": wav, "text": text, **self._asr}, model)
             words = []
             for item in res.get("words") or []:
                 try:
@@ -447,12 +549,13 @@ class OmniVoiceProvider(BaseProvider):
                 if str(w).strip():
                     words.append([str(w).strip(), round(s, 3), round(max(s, e), 3)])
             if words:
-                self.word_timings = words
                 self.timings_engine = "whisper"
+                return words
         except CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             self.log(f"⚠ Không dò được mốc thời gian từng từ ({exc}) — CapCut Draft Studio sẽ tự ước lượng.")
+        return None
 
     def _warn_cut_sample(self, voice_id: str) -> None:
         """Voices cloned before 3.2 may come from a sample cut mid-speech: say so once per run."""
@@ -466,49 +569,52 @@ class OmniVoiceProvider(BaseProvider):
             return
         if cut:
             self.log("⚠ File mẫu của giọng này dừng giữa lúc đang nói, nên model có thể đọc thêm tiếng cuối mẫu ở đầu "
-                     "mỗi câu/cụm. Cách sửa: trang Clone › OmniVoice › chọn lại file mẫu (có thể dùng chính "
+                     f"mỗi câu/cụm. Cách sửa: trang Clone › {self.name} › chọn lại file mẫu (có thể dùng chính "
                      f"{wav}), để trống lời thoại mẫu rồi tạo giọng mới — app sẽ tự cắt về chỗ nghỉ.")
 
-    def _synthesize_paused(self, pieces, voice_id, output_path, *, model, speed, language, options) -> str:
-        """Khoảng nghỉ giữa câu: one request per piece, then exactly the chosen silence after each piece.
-        The engine pads nothing; the user's pad_duration goes once at the start and once at the end."""
-        pad = max(0.0, float(options.get("pad_duration", omni.GEN_DEFAULTS["pad_duration"]) or 0))
-        opts = {**options, "pad_duration": 0.0}
-        segs = [(chunk, pause if i == len(chunks) - 1 else 0.0)
-                for piece, pause in pieces for chunks in [split_text(piece, self.max_chars)]
-                for i, chunk in enumerate(chunks)]
-        self.log(f"   ⏸ {self.name}: {len(segs)} cụm, nghỉ theo dấu câu")
-        with tempfile.TemporaryDirectory(prefix="tts_pause_") as td:
-            joined = str(Path(td) / "all.wav")
-            out = None
-            try:
-                for index, (chunk, pause) in enumerate(segs, 1):
-                    self._check_cancel()
-                    self.log(f"   ↳ {self.name}: cụm {index}/{len(segs)} — {chunk[:40]}"
-                             + (f" ⏸ {pause:g}s" if pause else ""))
-                    wav = str(Path(td) / f"p{index:04d}.wav")
-                    self._tts_wav(chunk, voice_id, wav, model=model, speed=speed, language=language, options=opts)
-                    with wave.open(wav, "rb") as src:
-                        params, frames = src.getparams(), src.readframes(src.getnframes())
-                    if out is None:
-                        out = wave.open(joined, "wb")
-                        out.setparams(params)
-                        first = params
-                        out.writeframes(_silence(first, pad))
-                    elif params[:3] != first[:3]:
-                        raise ProviderError("Bộ máy trả về các đoạn audio khác định dạng — không ghép được.")
-                    out.writeframes(frames + _silence(first, pause))
-                out.writeframes(_silence(first, pad))
-            finally:
-                if out is not None:
-                    out.close()
-            mp3 = str(Path(td) / "all.mp3")
-            wav_to_mp3(joined, mp3)
-            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(mp3, output_path)
-        return output_path
 
-    def _tts_wav(self, text, voice_id, wav, *, model, speed, language, options=None) -> None:
+class OmniVoiceProvider(LocalProvider):
+    """A library voice is a saved voice-clone prompt, so the same voice comes back for every row of a batch."""
+
+    name = "OmniVoice"
+    default_model = omni.DEFAULT_MODEL
+    max_chars = 500   # short requests = steady progress and a quick stop
+
+    def clone_voice(self, sample_path, display_name, language="", denoise=False, ref_text: str = "",
+                    model: str = "") -> str:
+        """Encode the sample once into a reusable prompt. Empty ref_text = Whisper writes it."""
+        voice_id = omni.new_voice_id()
+        try:
+            ref_text = self._prepare_sample(sample_path, voice_id, ref_text)
+            if not ref_text:
+                self.log("📝 Chưa có lời thoại của mẫu — OmniVoice tự chép lại bằng Whisper "
+                         "(lần đầu phải tải model Whisper ~1,6 GB)…")
+            res = self._ask({"cmd": "prompt", "audio": str(omni.voice_wav(voice_id)), "ref_text": ref_text or None,
+                             "preprocess": bool(self.config.get("ov_preprocess_prompt", True)),
+                             "out": str(omni.voice_prompt(voice_id))}, model)
+        except BaseException:
+            omni.delete_voice(voice_id)
+            raise
+        self.last_ref_text = res.get("ref_text") or ref_text
+        return voice_id
+
+    def design(self, text: str, instruct: str, output_wav: str, *, language: str = "", model: str = "",
+               options: dict | None = None) -> str:
+        """Voice Design / Auto Voice: no reference, the engine invents a voice matching `instruct`."""
+        self._ask(omni.tts_request(text, output_wav, language=language, instruct=instruct, options=options), model)
+        return output_wav
+
+    def _read_pieces(self, pieces, voice_id, output_path, *, model, speed, language, options):
+        """Between chosen pauses the engine pads nothing; the user's "Đệm lặng" goes once at each end."""
+        self.max_chars = 10 ** 9 if float(options.get("duration") or 0) > 0 else type(self).max_chars
+        self.piece_pad = 0.0
+        if len(pieces) > 1:
+            self.piece_pad = max(0.0, float(options.get("pad_duration", omni.GEN_DEFAULTS["pad_duration"]) or 0))
+            options = {**options, "pad_duration": 0.0}
+        return super()._read_pieces(pieces, voice_id, output_path, model=model, speed=speed, language=language,
+                                    options=options)
+
+    def _piece_wav(self, text, voice_id, wav, *, model, speed, language, options=None) -> None:
         prompt = omni.voice_prompt(voice_id)
         if not prompt.is_file():
             raise ProviderError("Không tìm thấy dữ liệu của giọng OmniVoice này trên máy (đã bị xoá hoặc được tạo ở "
@@ -518,12 +624,47 @@ class OmniVoiceProvider(BaseProvider):
                                    speed=max(lo, min(hi, float(speed or 1.0))), options=options), model)
         self.chars_used += len(text)
 
-    def synth_chunk(self, text, voice_id, *, model, speed, language, options=None) -> bytes:
-        with tempfile.TemporaryDirectory(prefix="tts_omni_") as td:
-            wav, mp3 = str(Path(td) / "a.wav"), str(Path(td) / "a.mp3")
-            self._tts_wav(text, voice_id, wav, model=model, speed=speed, language=language, options=options)
-            wav_to_mp3(wav, mp3)
-            return Path(mp3).read_bytes()
+
+class VoxCPMProvider(LocalProvider):
+    """A library voice = its sample (voices/<id>.wav) + transcript (optional) + style instruction (optional);
+    the last two travel in `options`, like OmniVoice's instruct."""
+
+    name = "VoxCPM2"
+    default_model = omni.VOX_MODEL
+    max_chars = 400
+    _asr = {"asr_only": True}        # never load OmniVoice just to hear a sample
+
+    def clone_voice(self, sample_path, display_name, language="", denoise=False, ref_text: str = "",
+                    model: str = "") -> str:
+        voice_id = omni.new_voice_id("vx_")
+        try:
+            self.last_ref_text = self._prepare_sample(sample_path, voice_id, ref_text)
+        except BaseException:
+            omni.delete_voice(voice_id)
+            raise
+        return voice_id
+
+    def design(self, text: str, instruct: str, output_wav: str, *, language: str = "", model: str = "",
+               options: dict | None = None) -> str:
+        """A new voice from a description in words ("young woman, warm and slow")."""
+        self._ask(omni.vox_request(text, output_wav, instruct=instruct, options=options), model)
+        return output_wav
+
+    def _piece_wav(self, text, voice_id, wav, *, model, speed, language, options=None) -> None:
+        sample = omni.voice_wav(voice_id)
+        if not sample.is_file():
+            raise ProviderError("Không tìm thấy file mẫu của giọng VoxCPM2 này trên máy (đã bị xoá hoặc được tạo ở "
+                                "máy khác) — hãy clone/thiết kế lại giọng.")
+        o = options or {}
+        req = omni.vox_request(text, wav, audio=str(sample), ref_text=o.get("ref_text", ""),
+                               instruct=o.get("instruct", ""), options=o)
+        req["language"] = language or None               # only used to write numbers out
+        self._ask(req, model)
+        self.chars_used += len(text)
+        lo, hi = SPEED_RANGE["VoxCPM2"]
+        speed = max(lo, min(hi, float(speed or 1.0)))
+        if abs(speed - 1.0) > 1e-3:                      # the model has no speed control
+            change_tempo(wav, speed)
 
 
 def _silence(params, seconds: float) -> bytes:
@@ -537,6 +678,8 @@ def build_provider(provider_name: str, secrets: dict, config: dict, log: LogFn =
                    cancel: CancelFn = None) -> BaseProvider:
     if provider_name == "OmniVoice":
         p: BaseProvider = OmniVoiceProvider(config, log=log, cancel=cancel)
+    elif provider_name == "VoxCPM2":
+        p = VoxCPMProvider(config, log=log, cancel=cancel)
     elif provider_name != "Inworld":
         raise ProviderError(f"Nhà cung cấp “{provider_name}” không còn được hỗ trợ.")
     else:
@@ -545,4 +688,5 @@ def build_provider(provider_name: str, secrets: dict, config: dict, log: LogFn =
             raise ProviderError("Chưa nhập Inworld API key (mục ⚙ Cài đặt).")
         p = InworldProvider(key, config.get("inworld_base_url", ""), log=log, cancel=cancel)
     p.want_timings = bool(config.get("word_timings", True))
+    p.lexicon_entries = config.get("_lexicon") or []       # a snapshot the caller puts in (storage.load_pronunciation)
     return p

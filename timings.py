@@ -16,6 +16,7 @@ Sources:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -23,6 +24,7 @@ import tempfile
 from pathlib import Path
 
 TAG = "WORD_TIMINGS"
+SOURCE_TAG = "TTS_SOURCE"      # 3.4: fingerprint of the text + voice the file was made from (see fingerprint())
 Word = list   # [text, start, end]
 
 
@@ -66,30 +68,35 @@ def _ffmeta_escape(value: str) -> str:
 def embed(mp3: str, words: list[Word], engine: str) -> bool:
     """Write the timings into the MP3 (audio is stream-copied, not re-encoded).
     Returns False (file untouched) when it could not be done; never raises."""
+    return bool(words) and tag(mp3, {TAG: payload(words, engine)})
+
+
+def tag(mp3: str, tags: dict[str, str]) -> bool:
+    """Write ID3 TXXX tags into the MP3 (they replace the tags it had). Never raises."""
     try:
-        return _embed(Path(mp3), words, engine)
-    except Exception:  # noqa: BLE001 - the voice file matters more than its timings
+        return _tag(Path(mp3), {k: v for k, v in tags.items() if v})
+    except Exception:  # noqa: BLE001
         return False
 
 
-def _embed(src: Path, words: list[Word], engine: str) -> bool:
+def _tag(src: Path, tags: dict[str, str]) -> bool:
     from media import _run, find_ffmpeg, probe_duration
 
     ffmpeg = find_ffmpeg()
-    if not words or not ffmpeg or not src.is_file():
+    if not tags or not ffmpeg or not src.is_file():
         return False
     # temp output beside the file: os.replace cannot move between drives (Windows C: -> D:)
     tmp = src.with_name(f".{src.stem}.tag-tmp{src.suffix}")
     with tempfile.TemporaryDirectory(prefix="tts_tag_") as td:
         meta = Path(td) / "meta.txt"
         # ffmetadata file: no command-line length limit for long files
-        meta.write_text(";FFMETADATA1\n" + f"{TAG}=" + _ffmeta_escape(payload(words, engine)) + "\n",
+        meta.write_text(";FFMETADATA1\n" + "".join(f"{k}={_ffmeta_escape(v)}\n" for k, v in tags.items()),
                         encoding="utf-8")
         try:
             proc = _run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-i", str(meta),
                          "-map", "0:a", "-map_metadata", "1", "-c", "copy", "-id3v2_version", "3",
                          "-write_xing", "1", str(tmp)])
-            if proc.returncode != 0 or not tmp.is_file() or read(str(tmp)) is None:
+            if proc.returncode != 0 or not tmp.is_file() or any(read_tag(str(tmp), k) != v for k, v in tags.items()):
                 return False
             before, after = probe_duration(str(src)), probe_duration(str(tmp))
             if not after or (before and abs(after - before) > 0.05):
@@ -107,6 +114,15 @@ def _syncsafe(b: bytes) -> int:
 
 def read(mp3: str) -> dict | None:
     """The WORD_TIMINGS payload of an MP3 (ID3v2.3/2.4 TXXX), or None."""
+    try:
+        obj = json.loads(read_tag(mp3, TAG) or "")
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) and isinstance(obj.get("words"), list) else None
+
+
+def read_tag(mp3: str, name: str) -> str | None:
+    """The value of the TXXX tag `name`, or None."""
     try:
         with open(mp3, "rb") as f:
             head = f.read(10)
@@ -143,12 +159,25 @@ def read(mp3: str) -> dict | None:
         if i < 0:
             continue
         desc = rest[:i].decode(codec, "replace")
-        if desc != TAG:
+        if desc != name:
             continue
-        value = rest[i + len(sep):].decode(codec, "replace").rstrip("\0")
-        try:
-            obj = json.loads(value)
-        except ValueError:
-            return None
-        return obj if isinstance(obj, dict) and isinstance(obj.get("words"), list) else None
+        return rest[i + len(sep):].decode(codec, "replace").rstrip("\0").lstrip("\ufeff")
     return None
+
+
+# ---------------------------------------------------------------- what a file was made from
+def fingerprint(spoken: str, *, provider: str, voice_id: str, model: str, speed: float, extra: str = "") -> str:
+    """Changes when the text (after the dictionary), the voice, the model, the speed or the instruction changes."""
+    data = json.dumps([" ".join(spoken.split()), provider, voice_id, model, round(float(speed), 2), extra],
+                      ensure_ascii=False)
+    return "1:" + hashlib.sha256(data.encode("utf-8")).hexdigest()[:24]
+
+
+def read_source(path: str) -> str | None:
+    """The fingerprint inside an MP3 / MP4 made by 3.4+, or None (older file, other program)."""
+    if str(path).lower().endswith(".mp3"):
+        return read_tag(path, SOURCE_TAG)
+    from media import read_comment
+
+    comment = read_comment(path)
+    return comment.partition("=")[2] or None if comment.startswith(SOURCE_TAG + "=") else None

@@ -3,7 +3,9 @@ from __future__ import annotations
 import html
 import os
 import subprocess
+import random
 import sys
+import time
 import traceback
 import uuid
 from datetime import datetime
@@ -14,50 +16,49 @@ from PyQt6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QPaint
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
     QStackedWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from storage import (APP_DIR, APP_NAME, APP_VERSION, LOG_PATH, REMOVED_PROVIDERS, ConfigStore, SecretStore,
-                     VoiceStore, migrate)
+                     VoiceStore, load_pronunciation, migrate, save_pronunciation)
 from theme import (ACCENTS, LOG_COLORS, PROVIDER_ACCENT, PROVIDER_ICON, STATUS_COLORS, YOUWEE_THEMES,
                    build_stylesheet, load_fonts, make_arrow_icons, youwee_colors)
-from media import VIDEO_SIZES, find_ffmpeg, make_video, probe_duration
-from providers import DELIVERY, INSTRUCTION_MODELS, LANGUAGES, MODELS, SPEED_RANGE, build_provider, language_label
-from utils import fmt_duration, parse_row_selection, safe_filename, sample_hint, split_text, validate_voice_sample
+from media import VIDEO_SIZES, find_ffmpeg, make_video
+from providers import (DELIVERY, FREE_PROVIDERS, INSTRUCTION_MODELS, LANGUAGES, LICENSE_NOTE, MODELS, SPEED_RANGE,
+                       build_provider, language_label)
+from utils import DESIGN_TEXT, PREVIEW_TEXT, fmt_duration, parse_row_selection, safe_filename, sample_hint, split_text, validate_voice_sample
+import excel_io
 import omni
+import quality
 import usage
 from widgets import (TOTAL_COLOR, Card, ChoiceRow, GlowBackground, GradientLabel, ResponsiveRow, StatTile,
                      UsageBarChart, UsageDonut, button, label)
+from vox_page import VoxPageMixin
 from workers import BatchWorker, FuncWorker, produce_outputs
 import updater
 from app_info import GITHUB_REPO
 
 FORMAT_OPTIONS = [("mp3", "🎵  MP3", "blue"), ("mp4", "🎬  MP4", "pink"), ("both", "🎵+🎬  Cả hai", "violet")]
-PREVIEW_TEXT = {
-    "vi": "Xin chào! Đây là giọng đọc thử của tôi. Chúc bạn một ngày thật vui vẻ.",
-    "en": "Hello! This is a quick preview of my voice. Have a wonderful day.",
-}
 STATUS_TEXT = {"pending": "⏺ Chờ", "running": "⏳ Đang chạy", "ok": "✅ Xong", "error": "❌ Lỗi",
                "skipped": "⏭ Bỏ qua", "stopped": "⏹ Đã dừng", "unselected": "· Không chạy lần này"}
 # batch table columns
-B_STT, B_ROW, B_NAME, B_TEXT, B_CHARS, B_STATUS = range(6)
+B_STT, B_ROW, B_NAME, B_TEXT, B_CHARS, B_STATUS, B_VOICE = range(7)     # B_VOICE is hidden until a column is chosen
 NAV = [
     ("🧬", "Clone giọng", "violet"),
     ("🗣", "Đọc văn bản", "blue"),
     ("📊", "Hàng loạt Excel", "green"),
     ("🎬", "Video MP4", "pink"),
     ("🌍", "OmniVoice", "violet"),
+    ("💎", "VoxCPM2", "cyan"),
     ("⚙", "Cài đặt API", "amber"),
     ("📈", "Mức dùng", "violet"),
     ("🔄", "Cập nhật", "teal"),
     ("📖", "Hướng dẫn", "cyan"),
 ]
-(PAGE_CLONE, PAGE_TTS, PAGE_BATCH, PAGE_VIDEO, PAGE_OMNI, PAGE_SETTINGS, PAGE_USAGE, PAGE_UPDATE,
- PAGE_GUIDE) = range(9)
+(PAGE_CLONE, PAGE_TTS, PAGE_BATCH, PAGE_VIDEO, PAGE_OMNI, PAGE_VOX, PAGE_SETTINGS, PAGE_USAGE, PAGE_UPDATE,
+ PAGE_GUIDE) = range(10)
 UI_STYLES = [("classic", "🎨  Cổ điển (nhiều màu)", "violet"), ("youwee", "🧊  Youwee (kính mờ, 1 màu nhấn)", "blue")]
-DESIGN_TEXT = {"vi": "Xin chào, đây là giọng nói vừa được thiết kế. Bạn thấy giọng này thế nào?",
-               "en": "Hello, this is a freshly designed voice. How does it sound to you?"}
 OMNI_URL = "https://github.com/k2-fsa/OmniVoice"
 VIEW_FOR_DAYS = {1: "24h", 7: "7d", 30: "30d", 90: "90d"}
 UPDATE_EVERY_MS = 6 * 3600 * 1000
@@ -81,7 +82,7 @@ def exts_for(fmt: str) -> list[str]:
     return {"mp3": [".mp3"], "mp4": [".mp4"], "both": [".mp3", ".mp4"]}[fmt]
 
 
-class MainWindow(QMainWindow):
+class MainWindow(VoxPageMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
@@ -104,7 +105,24 @@ class MainWindow(QMainWindow):
         self.batch_path = ""
         self.batch_tasks: list[dict] = []
         self.batch_state: list[str] = []
+        self._painted: list = []
+        self.batch_shown_dir = ""               # where the files of the rows in the table are
         self.batch_map: list[int] = []
+        self.batch_detail: list[str] = []
+        self.batch_notes: dict[int, list] = {}   # row -> why it is worth listening to again
+        self.batch_book: excel_io.Workbook | None = None
+        self.lexicon = load_pronunciation()
+        self._log_lines: list[str] = []
+        self._log_file = None
+        self._log_timer = QTimer(self)
+        self._log_timer.setSingleShot(True)
+        self._log_timer.timeout.connect(self._flush_log)
+        self._count_timer = QTimer(self)
+        self._count_timer.setSingleShot(True)
+        self._count_timer.timeout.connect(self._update_counter)
+        self._count_next = 0.0
+        self._usage_memo: tuple = (None, None)
+        self._usage_dirty = False
         self.last_outputs: list[str] = []
         self.latest_release = None
         self.batch_selected: set[int] = set()   # 0-based task indexes chosen by the STT filter
@@ -157,7 +175,7 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         for builder in (self._page_clone, self._page_tts, self._page_batch, self._page_video, self._page_omni,
-                        self._page_settings, self._page_usage, self._page_update, self._page_guide):
+                        self._page_vox, self._page_settings, self._page_usage, self._page_update, self._page_guide):
             self.stack.addWidget(builder())
 
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -270,8 +288,10 @@ class MainWindow(QMainWindow):
 
     def go(self, idx: int):
         self.stack.setCurrentIndex(idx)
-        if idx == PAGE_OMNI:
+        if idx in (PAGE_OMNI, PAGE_VOX):
             self._refresh_omni()
+        if idx == PAGE_USAGE and self._usage_dirty:
+            self._refresh_usage()
         if idx == PAGE_VIDEO:
             QTimer.singleShot(0, self._update_video_preview)
         for i, b in enumerate(self.nav_buttons):
@@ -352,28 +372,128 @@ class MainWindow(QMainWindow):
         return box
 
     def _ov_options_box(self, key: str) -> QWidget:
-        """Shown instead of the Inworld options when the chosen voice is an OmniVoice one."""
+        """Shown instead of the Inworld options when the chosen voice runs on this computer."""
         box = QWidget()
         v = QVBoxLayout(box)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(8)
         r = QHBoxLayout()
         r.setSpacing(8)
+        box.tags = None
         if key == "tts":
-            tags = QComboBox()
+            tags = box.tags = QComboBox()
             tags.addItem("➕ Chèn tiếng động…", "")
             for tag, text in omni.NONVERBAL_TAGS:
                 tags.addItem(f"{tag}   {text}", tag)
             tags.setToolTip("Chèn thẻ tiếng động (cười, thở dài, ngạc nhiên…) vào vị trí con trỏ trong văn bản.")
             tags.activated.connect(lambda _i, c=tags: self._insert_tag(c))
             r.addWidget(tags, 1)
-        r.addWidget(button("🎛 Thông số OmniVoice", size="small", tint="violet", slot=lambda: self.go(PAGE_OMNI),
-                           tip="Số bước, khử nhiễu, thời lượng cố định… áp dụng cho mọi lần đọc bằng OmniVoice"))
-        if key != "tts":
-            r.addStretch()
+        box.settings = button("🎛 Thông số OmniVoice", size="small", tint="violet",
+                              slot=lambda: self.go(PAGE_VOX if box.provider == "VoxCPM2" else PAGE_OMNI),
+                              tip="Số bước, seed, khoảng nghỉ… áp dụng cho mọi lần đọc bằng model này")
+        box.provider = "OmniVoice"
+        r.addWidget(box.settings)
+        r.addStretch()
         v.addLayout(r)
+        box.note = label("", role="hint", wrap=True)
+        v.addWidget(box.note)
         self.ov_boxes[key] = box
         return box
+
+    def _sync_ov_box(self, key: str, provider: str):
+        box = self.ov_boxes.get(key)
+        if not box:
+            return
+        box.setVisible(provider in FREE_PROVIDERS)
+        if provider in FREE_PROVIDERS:
+            box.provider = provider
+            box.settings.setText(f"🎛 Thông số {provider}")
+            box.note.setText("📜 " + LICENSE_NOTE[provider])
+            if box.tags is not None:
+                box.tags.setVisible(provider == "OmniVoice")
+
+    @staticmethod
+    def _seed_box() -> QSpinBox:
+        w = QSpinBox()
+        w.setRange(0, 2 ** 31 - 1)
+        w.setSpecialValueText("Ngẫu nhiên")
+        w.setToolTip("Ngẫu nhiên: mỗi lần đọc hơi khác nhau. Đặt một số cố định: đọc lại cùng văn bản, cùng giọng, cùng "
+                     "thông số trên cùng máy sẽ ra gần như y hệt.\nMuốn có lại một bản đã ưng: chép số sau 🎲 trong Nhật ký "
+                     "vào đây.")
+        return w
+
+    # ---------------------------------------------------------------- 3.4: loudness, dictionary, checks
+    def _loudness_combo(self) -> QComboBox:
+        c = QComboBox()
+        for key, _lufs, text in quality.LOUDNESS:
+            c.addItem(text, key)
+        c.setCurrentIndex(max(0, c.findData(self.config.get("loudness", "off"))))
+        c.setToolTip("Đưa mọi file về cùng một độ to: đo cả file rồi tăng/giảm đều, giữ nguyên độ dài và sắc thái giọng.\n"
+                     "YouTube tự hạ video to hơn −14 LUFS, nên −14 là mức hợp lý cho video.")
+        c.currentIndexChanged.connect(lambda _i, box=c: self._save_shared("loudness", box.currentData()))
+        return c
+
+    def _shared_check(self, key: str, text: str, tip: str) -> QCheckBox:
+        c = QCheckBox(text)
+        c.setToolTip(tip)
+        c.setChecked(bool(self.config.get(key)))
+        c.toggled.connect(lambda on, k=key: self._save_shared(k, bool(on)))
+        return c
+
+    def _save_shared(self, key: str, value):
+        """A setting shown on both reading pages."""
+        self.config = self.config_store.save({key: value})
+        for name in ("tts_loudness", "batch_loudness"):
+            box = getattr(self, name, None)
+            if key == "loudness" and box is not None and box.currentData() != value:
+                box.blockSignals(True)
+                box.setCurrentIndex(max(0, box.findData(value)))
+                box.blockSignals(False)
+        if key == "check_words" and value and not omni.is_installed():
+            self.log("⚠ So lời đọc với văn bản cần Whisper trong bộ máy OmniVoice/VoxCPM2 — hãy cài ở trang 🌍 OmniVoice. "
+                     "Chưa cài thì app chỉ kiểm tra tín hiệu âm thanh.")
+
+    def _dictionary_button(self, size: str | None = None) -> QPushButton:
+        b = button("", tint="blue", size=size, slot=self.open_dictionary,
+                   tip="Dạy app đọc đúng tên riêng, từ khó. Dùng cho mọi giọng, ở cả Đọc văn bản lẫn Hàng loạt")
+        self.dict_buttons = getattr(self, "dict_buttons", []) + [b]
+        self._label_dictionary()
+        return b
+
+    def _label_dictionary(self):
+        n = sum(e["on"] for e in self.lexicon)
+        for b in getattr(self, "dict_buttons", []):
+            b.setText("📖 Từ điển phát âm" + (f" ({n})" if n else ""))
+
+    def open_dictionary(self):
+        from dialogs import PronunciationDialog
+
+        combo = self.batch_voice if self.stack.currentIndex() == PAGE_BATCH else self.tts_voice
+        voice = self._voice_from_combo(combo) or {}
+
+        def speak(text, entries):
+            if voice:
+                self._preview_voice(voice["provider"], voice["provider_voice_id"], voice.get("local_name", ""),
+                                    voice.get("language", ""), "thu_phat_am", text=text, lexicon=entries)
+
+        dlg = PronunciationDialog(self.lexicon, self.voice_store.list(), self, language=voice.get("language", ""),
+                                  voice_id=voice.get("provider_voice_id", ""), speak=speak)
+        if dlg.exec():
+            self.set_dictionary(dlg.entries)
+
+    def set_dictionary(self, entries: list[dict]):
+        try:
+            save_pronunciation(entries)
+        except OSError as exc:
+            QMessageBox.critical(self, "Không lưu được từ điển", str(exc))
+            return
+        self.lexicon = load_pronunciation()
+        self._label_dictionary()
+        self.log(f"📖 Đã lưu từ điển phát âm: {len(self.lexicon)} mục.")
+
+    def _insert_text(self, text: str):
+        self.tts_text.insertPlainText(text)
+        self.tts_text.setFocus()
 
     def _insert_tag(self, combo: QComboBox):
         tag = combo.currentData()
@@ -389,8 +509,32 @@ class MainWindow(QMainWindow):
     def _ov_model(self) -> str:
         return (self.config.get("model_OmniVoice") or "").strip() or omni.DEFAULT_MODEL
 
+    def _voice_options(self, voice: dict, key: str = "batch", model: str = "") -> dict:
+        """The settings that travel with one voice."""
+        prov = voice["provider"]
+        if prov == "OmniVoice":
+            return self._ov_options(voice)
+        if prov == "VoxCPM2":
+            return {**omni.vox_options(self.config), "instruct": voice.get("instruct", ""),
+                    "ref_text": voice.get("ref_text", "")}
+        options = self._iw_options(key)
+        if model not in INSTRUCTION_MODELS:
+            options["instruction"] = ""
+        return options
+
+    def _model_for(self, prov: str) -> str:
+        saved = (self.config.get(f"model_{prov}") or "").strip()
+        return saved if saved in MODELS[prov] or (saved and prov in FREE_PROVIDERS) else MODELS[prov][0]
+
     def _provider_ready(self, prov: str) -> bool:
-        """Inworld needs its API key, OmniVoice needs its engine installed."""
+        """Inworld needs its API key, the local models need their engine installed."""
+        if prov == "VoxCPM2":
+            if omni.is_vox_installed():
+                return True
+            self.go(PAGE_VOX)
+            QMessageBox.warning(self, "Chưa cài VoxCPM2", "Giọng VoxCPM2 chạy trên máy của bạn nên cần cài một lần.\n"
+                                "Bấm “⬇ Cài đặt VoxCPM2” ở trang 💎 VoxCPM2.")
+            return False
         if prov == "OmniVoice":
             if omni.is_installed():
                 return True
@@ -413,8 +557,7 @@ class MainWindow(QMainWindow):
         voice = self._voice_from_combo(combo)
         is_iw = bool(voice) and voice.get("provider") == "Inworld"
         o["box"].setVisible(is_iw)
-        if key in self.ov_boxes:
-            self.ov_boxes[key].setVisible(bool(voice) and voice.get("provider") == "OmniVoice")
+        self._sync_ov_box(key, (voice or {}).get("provider", ""))
         model = o["model"].currentText().strip()
         ok = model in INSTRUCTION_MODELS
         o["instruction"].setEnabled(ok)
@@ -458,7 +601,8 @@ class MainWindow(QMainWindow):
         form = Card("Tạo giọng mới", "violet")
         form.add(label("① Chọn nhà cung cấp", role="field"))
         self.clone_provider = ChoiceRow([("Inworld", "🌊  Inworld", "teal"),
-                                         ("OmniVoice", "🌍  OmniVoice (miễn phí)", "violet")])
+                                         ("OmniVoice", "🌍  OmniVoice", "violet"),
+                                         ("VoxCPM2", "💎  VoxCPM2", "cyan")])
         self.clone_provider.changed.connect(self._clone_provider_changed)
         form.add(self.clone_provider)
         self.clone_rules = label("", role="hint", wrap=True)
@@ -498,7 +642,7 @@ class MainWindow(QMainWindow):
         ovh = QHBoxLayout()
         ovh.addWidget(label("Lời thoại trong file mẫu", role="muted"), 1)
         self.clone_transcribe = button("📝 Tự chép lời", size="small", tint="cyan", slot=self.transcribe_sample,
-                                       tip="Để OmniVoice (Whisper) nghe file mẫu và chép lại lời — rồi bạn sửa nếu sai")
+                                       tip="Để Whisper nghe file mẫu và chép lại lời — rồi bạn sửa nếu sai")
         ovh.addWidget(self.clone_transcribe)
         ov.addLayout(ovh)
         self.clone_ref_text = QTextEdit()
@@ -596,6 +740,9 @@ class MainWindow(QMainWindow):
         # ---- left: text
         text_card = Card("Nội dung cần đọc", "cyan")
         tools = QHBoxLayout()
+        tools.addWidget(button("⏸ Chèn nghỉ", size="small", tint="violet", slot=lambda: self._insert_text("[pause 1s] "),
+                               tip="Chèn khoảng nghỉ đúng 1 giây vào vị trí con trỏ — sửa số tuỳ ý: [pause 0.5s], [pause 2s].\n"
+                                   "Đọc chậm / nhanh một đoạn: [slow]…[/slow], [fast]…[/fast]. Dùng được với mọi giọng, cả trong Excel."))
         tools.addWidget(button("📋 Dán", size="small", tint="cyan", slot=self._paste_text))
         tools.addWidget(button("📄 Mở .txt", size="small", tint="teal", slot=self._open_txt))
         tools.addWidget(button("🧹 Xóa hết", size="small", tint="red", slot=lambda: self.tts_text.clear()))
@@ -689,6 +836,10 @@ class MainWindow(QMainWindow):
                             slot=lambda: self.go(PAGE_VIDEO)), 3, 1)
         self.tts_timings = self._timings_box(short=True)
         og.addWidget(self.tts_timings, 4, 1)
+        self.tts_loudness = self._loudness_combo()
+        og.addWidget(label("🎚 Âm lượng", role="field"), 5, 0)
+        og.addWidget(self.tts_loudness, 5, 1)
+        og.addWidget(self._dictionary_button(), 6, 1)
         og.setColumnStretch(1, 1)
         out.add(og)
         right.addWidget(out)
@@ -721,8 +872,15 @@ class MainWindow(QMainWindow):
         self.batch_sheet.currentTextChanged.connect(self._batch_sheet_changed)
         self.batch_text_col = QComboBox()
         self.batch_name_col = QComboBox()
-        self.batch_text_col.currentIndexChanged.connect(lambda _: self._batch_load_tasks())
-        self.batch_name_col.currentIndexChanged.connect(lambda _: self._batch_load_tasks())
+        self.batch_voice_col = QComboBox()
+        self.batch_speed_col = QComboBox()
+        self.batch_voice_col.setToolTip("Mỗi dòng một giọng: ghi tên giọng đúng như trong Thư viện giọng (hoặc Voice ID).\n"
+                                        "Ô trống = dùng giọng chọn ở bên phải.")
+        self.batch_speed_col.setToolTip("Mỗi dòng một tốc độ, ví dụ 0.9 hoặc 110%. Ô trống = tốc độ chọn ở bên phải.")
+        for c in (self.batch_text_col, self.batch_name_col, self.batch_voice_col, self.batch_speed_col):
+            c.setMinimumContentsLength(8)
+            c.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            c.currentIndexChanged.connect(lambda _: self._batch_load_tasks())
         sg.addWidget(label("📄 File", role="field"), 0, 0)
         sg.addWidget(self.batch_file, 0, 1)
         sg.addWidget(button("📂 Chọn", tint="green", slot=self.select_batch_file), 0, 2)
@@ -732,16 +890,24 @@ class MainWindow(QMainWindow):
         sg.addWidget(self.batch_text_col, 2, 1, 1, 2)
         sg.addWidget(label("🏷 Cột tên file", role="field"), 3, 0)
         sg.addWidget(self.batch_name_col, 3, 1, 1, 2)
+        vr = QHBoxLayout()
+        vr.setSpacing(8)
+        vr.addWidget(self.batch_voice_col, 3)
+        vr.addWidget(label("⚡ Tốc độ", role="field"))
+        vr.addWidget(self.batch_speed_col, 2)
+        sg.addWidget(label("🎤 Cột giọng", role="field"), 4, 0)
+        sg.addLayout(vr, 4, 1, 1, 2)
         self.batch_rows = QLineEdit()
         self.batch_rows.setPlaceholderText("Trống = chạy tất cả  •  ví dụ: 1-10, 15, 20-25, 40-")
         self.batch_rows.setToolTip("Chỉ chạy các dòng có số thứ tự (cột STT trong bảng bên dưới) này.\n"
                                    "Dùng dấu phẩy để tách, dấu gạch ngang cho khoảng; “40-” = từ 40 đến hết.")
         self.batch_rows.textChanged.connect(lambda _: self._apply_row_selection())
-        sg.addWidget(label("🔢 Chỉ chạy STT", role="field"), 4, 0)
-        sg.addWidget(self.batch_rows, 4, 1)
-        sg.addWidget(button("✖", size="small", tip="Xóa, chạy tất cả", slot=lambda: self.batch_rows.clear()), 4, 2)
+        sg.addWidget(label("🔢 Chỉ chạy STT", role="field"), 5, 0)
+        sg.addWidget(self.batch_rows, 5, 1)
+        sg.addWidget(button("✖", size="small", tip="Xóa, chạy tất cả", slot=lambda: self.batch_rows.clear()), 5, 2)
         self.batch_rows_hint = label("", role="hint", wrap=True)
-        sg.addWidget(self.batch_rows_hint, 5, 1, 1, 2)
+        self.batch_rows_hint.hide()
+        sg.addWidget(self.batch_rows_hint, 6, 1, 1, 2)
         sg.setColumnStretch(1, 1)
         src.add(sg)
         br = QHBoxLayout()
@@ -777,7 +943,8 @@ class MainWindow(QMainWindow):
         self.batch_threads.setToolTip("Số dòng xử lý cùng lúc. 2–3 là an toàn; quá cao dễ bị giới hạn tốc độ API.\n"
                                       "Giọng OmniVoice: máy chỉ đọc được từng dòng một, nhiều luồng không nhanh hơn.")
         self.batch_skip = QCheckBox("Bỏ qua dòng đã có file")
-        self.batch_skip.setToolTip("Chạy tiếp từ chỗ dừng: dòng nào đã có file đầu ra sẽ không tạo lại (không tốn phí).")
+        self.batch_skip.setToolTip("Chạy tiếp từ chỗ dừng: dòng nào đã có file đầu ra sẽ không tạo lại (không tốn phí).\n"
+                                   "Dòng đã sửa chữ hoặc đổi giọng: xem ô “Đọc lại dòng đã sửa” ở thẻ Chất lượng.")
         self.batch_merge = QCheckBox("Gộp tất cả thành 1 file (thêm file _GOP)")
         self.batch_merge.setToolTip("Ngoài từng file riêng, tạo thêm 1 file gộp theo thứ tự dòng.")
         cg.addWidget(label("🎤 Giọng", role="field"), 0, 0)
@@ -809,6 +976,7 @@ class MainWindow(QMainWindow):
         cfg.body.addStretch()
         row.add(cfg, 1)
         lay.addWidget(row)
+        lay.addWidget(self._quality_card())
         lay.addWidget(self._queue_card())
 
         tiles = QHBoxLayout()
@@ -843,18 +1011,35 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.batch_progress)
         self.batch_status = label("Chưa chạy.", role="hint")
         lay.addWidget(self.batch_status)
+        again = QHBoxLayout()
+        again.setSpacing(8)
+        self.batch_again = button("🎲 Đọc lại dòng chọn", size="small", tint="violet", slot=self.reread_selected,
+                                  tip="Chọn một hay nhiều dòng trong bảng (giữ Ctrl/Shift) rồi bấm: tạo lại và ghi đè file cũ. "
+                                      "OmniVoice/VoxCPM2 sẽ đọc ra một bản khác")
+        self.batch_pick_notes = button("⚠ Chọn dòng cần nghe lại", size="small", tint="orange", slot=self.select_noted,
+                                       tip="Chọn các dòng mà phần kiểm tra âm thanh thấy có điểm đáng ngờ")
+        self.batch_play = button("▶ Nghe dòng chọn", size="small", tint="cyan", slot=self.play_selected,
+                                 tip="Mở file của dòng đang chọn (hoặc nháy đúp vào dòng)")
+        for b in (self.batch_again, self.batch_pick_notes, self.batch_play):
+            b.setEnabled(False)
+            again.addWidget(b)
+        again.addStretch()
+        lay.addLayout(again)
 
-        self.batch_table = QTableWidget(0, 6)
-        self.batch_table.setHorizontalHeaderLabels(["STT", "Dòng Excel", "Tên file", "Nội dung", "Ký tự", "Trạng thái"])
+        self.batch_table = QTableWidget(0, 7)
+        self.batch_table.setHorizontalHeaderLabels(["STT", "Dòng Excel", "Tên file", "Nội dung", "Ký tự", "Trạng thái",
+                                                    "Giọng"])
         bh = self.batch_table.horizontalHeader()
-        bh.setSectionResizeMode(B_STT, QHeaderView.ResizeMode.ResizeToContents)
-        bh.setSectionResizeMode(B_ROW, QHeaderView.ResizeMode.ResizeToContents)
-        bh.setSectionResizeMode(B_NAME, QHeaderView.ResizeMode.Interactive)
+        # no ResizeToContents here: Qt would measure the column again for every single cell written
+        for c in range(7):
+            bh.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
         bh.setSectionResizeMode(B_TEXT, QHeaderView.ResizeMode.Stretch)
-        bh.setSectionResizeMode(B_CHARS, QHeaderView.ResizeMode.ResizeToContents)
-        bh.setSectionResizeMode(B_STATUS, QHeaderView.ResizeMode.Interactive)
-        self.batch_table.setColumnWidth(B_NAME, 150)
-        self.batch_table.setColumnWidth(B_STATUS, 260)
+        for c, width in ((B_STT, 56), (B_ROW, 92), (B_NAME, 150), (B_CHARS, 74), (B_STATUS, 270), (B_VOICE, 150)):
+            self.batch_table.setColumnWidth(c, width)
+        bh.moveSection(bh.visualIndex(B_VOICE), bh.visualIndex(B_TEXT))
+        self.batch_table.setColumnHidden(B_VOICE, True)
+        self.batch_table.itemSelectionChanged.connect(self._sync_row_buttons)
+        self.batch_table.doubleClicked.connect(lambda _: self.play_selected())
         self.batch_table.verticalHeader().setVisible(False)
         self.batch_table.setAlternatingRowColors(True)
         self.batch_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -863,6 +1048,42 @@ class MainWindow(QMainWindow):
         self.batch_table.setWordWrap(False)
         lay.addWidget(self.batch_table, 1)
         return page
+
+    def _quality_card(self) -> Card:
+        card = Card("🎚  Chất lượng & kiểm tra", "teal")
+        g = QGridLayout()
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(8)
+        self.batch_loudness = self._loudness_combo()
+        r = QHBoxLayout()
+        r.setSpacing(8)
+        r.addWidget(label("🎚 Cân âm lượng", role="field"))
+        r.addWidget(self.batch_loudness)
+        r.addSpacing(6)
+        r.addWidget(self._dictionary_button())
+        r.addStretch()
+        card.add(r)
+        self.batch_redo = self._shared_check(
+            "redo_changed", "🔁 Đọc lại dòng đã sửa",
+            "Khi bật “Bỏ qua dòng đã có file”: dòng nào bạn đã sửa chữ, đổi giọng, model, tốc độ hoặc cách phát âm thì vẫn "
+            "được đọc lại; dòng không đổi thì bỏ qua.\nFile tạo bằng bản cũ hơn 3.4 không có dấu nhận biết nên vẫn được bỏ qua.")
+        self.batch_check = self._shared_check(
+            "check_audio", "🩺 Kiểm tra âm thanh",
+            "Sau mỗi file, app tự tìm khoảng lặng dài, vỡ tiếng, file quá ngắn/dài so với văn bản, file to nhỏ khác "
+            "thường — và đánh dấu dòng nên nghe lại. Không làm thay đổi file.")
+        self.batch_words = self._shared_check(
+            "check_words", "🔎 Whisper so lời đọc với văn bản",
+            "Whisper nghe lại từng file và báo chỗ đọc thừa hoặc thiếu chữ. Chậm thêm vài giây mỗi file; cần đã cài bộ máy "
+            "OmniVoice/VoxCPM2.\nGiọng OmniVoice/VoxCPM2 đang bật “⏱ Ghi mốc từng từ” thì phần này có sẵn, không tốn thêm "
+            "thời gian. Chỉ là gợi ý: tên riêng và con số có thể bị báo nhầm.")
+        self.batch_check.toggled.connect(self.batch_words.setEnabled)
+        self.batch_words.setEnabled(self.batch_check.isChecked())
+        g.addWidget(self.batch_redo, 0, 0)
+        g.addWidget(self.batch_check, 0, 1)
+        g.addWidget(self.batch_words, 0, 2)
+        g.setColumnStretch(3, 1)
+        card.add(g)
+        return card
 
     def _queue_card(self) -> Card:
         """"Hàng chờ": several Excel files, each with its own settings and output folder, run one after another."""
@@ -1029,14 +1250,14 @@ class MainWindow(QMainWindow):
         iw.body.addStretch()
         row.add(iw, 1)
 
-        ov = Card("🌍  OmniVoice", "violet", "Miễn phí • chạy trên máy của bạn, không cần API key • 600+ ngôn ngữ • "
-                                              "clone giọng từ 3–10 giây mẫu • thiết kế giọng không cần mẫu")
+        ov = Card("🌍  OmniVoice  •  💎 VoxCPM2", "violet", "Miễn phí, chạy trên máy của bạn, không cần API key. OmniVoice: 600+ ngôn "
+                  "ngữ, phi thương mại. VoxCPM2: 30 ngôn ngữ, 48 kHz, dùng thương mại được.")
         self.ov_settings_status = label("", role="hint", wrap=True)
         ov.add(self.ov_settings_status)
         orow = QHBoxLayout()
-        orow.addWidget(button("🌍  Mở trang OmniVoice", tint="violet", slot=lambda: self.go(PAGE_OMNI),
+        orow.addWidget(button("🌍 Trang OmniVoice", tint="violet", slot=lambda: self.go(PAGE_OMNI),
                               tip="Cài bộ máy, thiết kế giọng, chỉnh thông số"))
-        orow.addWidget(button("🔗 Trang dự án", tint="blue", slot=lambda: QDesktopServices.openUrl(QUrl(OMNI_URL))))
+        orow.addWidget(button("💎 Trang VoxCPM2", tint="cyan", slot=lambda: self.go(PAGE_VOX)))
         orow.addStretch()
         ov.add(orow)
         ov.body.addStretch()
@@ -1098,7 +1319,8 @@ class MainWindow(QMainWindow):
         page, lay, head = self._page(
             "🌍", "OmniVoice — miễn phí, chạy trên máy",
             "Model mã nguồn mở của k2-fsa: 600+ ngôn ngữ, clone giọng, thiết kế giọng không cần mẫu. Cài bộ máy một "
-            "lần (vài GB), sau đó đọc bao nhiêu cũng không tốn phí.", "violet")
+            "lần (vài GB), sau đó đọc bao nhiêu cũng không tốn phí.\n⚠ " + LICENSE_NOTE["OmniVoice"]
+            + " Kênh có kiếm tiền nên dùng 💎 VoxCPM2 hoặc Inworld.", "violet")
         head.addWidget(button("🔗 Dự án OmniVoice", tint="blue", slot=lambda: QDesktopServices.openUrl(QUrl(OMNI_URL))))
         row = ResponsiveRow(1000)
         self.responsive.append(row)
@@ -1189,6 +1411,10 @@ class MainWindow(QMainWindow):
             gg.addWidget(lb, i // 2, (i % 2) * 2)
             gg.addWidget(w, i // 2, (i % 2) * 2 + 1)
             self.ov_fields[key] = w
+        seed = self._seed_box()
+        gg.addWidget(label("🎲 Seed", role="field"), len(spec) // 2 + 1, 0)
+        gg.addWidget(seed, len(spec) // 2 + 1, 1, 1, 3)
+        self.ov_fields["seed"] = seed
         gg.setColumnStretch(1, 1)
         gg.setColumnStretch(3, 1)
         gen.add(gg)
@@ -1219,7 +1445,7 @@ class MainWindow(QMainWindow):
         pau = Card("⏸  Khoảng nghỉ giữa câu", "teal",
                    "Model tự đọc liền các câu ngắn (“Gold. pearls. silk.”). Bật mục này để app đọc từng cụm rồi chèn "
                    "đúng chừng ấy giây lặng sau mỗi dấu câu NẰM GIỮA đoạn — cuối đoạn không thêm. Đặt 0 = không ngắt "
-                   "ở dấu đó. Đoạn có nhiều dấu câu sẽ đọc lâu hơn (mỗi cụm là một lần tạo).")
+                   "ở dấu đó. Đoạn có nhiều dấu câu sẽ đọc lâu hơn (mỗi cụm là một lần tạo). Dùng cho cả OmniVoice và VoxCPM2.")
         c = QCheckBox("⏸ Bật khoảng nghỉ theo dấu câu")
         c.setToolTip("Không áp dụng khi đặt Thời lượng (s) > 0.")
         self.ov_fields["pause_enabled"] = c
@@ -1228,15 +1454,15 @@ class MainWindow(QMainWindow):
         pg.setHorizontalSpacing(10)
         pg.setVerticalSpacing(8)
         marks = [("pause_comma", "Dấu phẩy  ,"), ("pause_semicolon", "Chấm phẩy, hai chấm  ; :"),
-                 ("pause_period", "Dấu chấm, hỏi, than  . ? !"), ("pause_ellipsis", "Ba chấm  … ...")]
+                 ("pause_period", "Dấu chấm, hỏi, than  . ? !"), ("pause_ellipsis", "Ba chấm  … ..."), ("pause_paragraph", "Sang đoạn mới (cách 1 dòng trống)")]
         for i, (key, text) in enumerate(marks):
             w = QDoubleSpinBox()
             w.setRange(0.0, 5.0)
             w.setSingleStep(0.05)
             w.setDecimals(2)
             w.setSuffix(" giây")
-            w.setToolTip(f"Mặc định {omni.PAUSE_DEFAULTS[key]:g} giây. 0 = không ngắt ở dấu này. Khi bật “Cắt lặng ở "
-                         "kết quả”, mỗi cụm còn giữ tối đa ~0,1 giây lặng tự nhiên ở hai đầu, cộng thêm vào số này.")
+            w.setToolTip(f"Mặc định {omni.PAUSE_DEFAULTS[key]:g} giây. 0 = không ngắt ở dấu này. Khoảng lặng tự nhiên ở hai "
+                         "đầu mỗi cụm đã được tính vào, nên nghe đúng bằng số này.")
             pg.addWidget(label(text, role="field"), i, 0)
             pg.addWidget(w, i, 1)
             self.ov_fields[key] = w
@@ -1388,7 +1614,16 @@ class MainWindow(QMainWindow):
             if info.get("plan") == "cpu":
                 detail += "\n🐢 Đang dùng CPU: đọc chậm hơn GPU nhiều lần (1 phút audio có thể mất vài phút)."
         else:
-            plan = omni.torch_plan(self.config.get("ov_hardware", "auto")) if hasattr(self, "omni_hardware") else {}
+            plan = {}
+            if hasattr(self, "omni_hardware"):
+                if omni.nvidia_known() or sys.platform == "darwin":
+                    plan = omni.torch_plan(self.config.get("ov_hardware", "auto"))
+                else:                                    # asking the driver can take seconds: not on the UI thread
+                    plan = {"label": "đang dò card đồ hoạ…", "gb": 14}
+                    if not getattr(self, "_probing_gpu", False):
+                        self._probing_gpu = True
+                        self._run(lambda *_a: omni.has_nvidia(), lambda _r: self._refresh_omni(),
+                                  lambda _e: None).quiet = True
             status = "⚪ Chưa cài bộ máy"
             detail = (f"Bấm Cài đặt: app tự tải Python riêng, PyTorch ({plan.get('label', '')}) và OmniVoice vào "
                       f"{omni.ROOT} — cần khoảng {plan.get('gb', 8)} GB trống và mạng ổn định; model tải thêm ở lần đọc đầu.")
@@ -1411,6 +1646,7 @@ class MainWindow(QMainWindow):
             self.design_btn.setEnabled(not busy)
         if hasattr(self, "ov_settings_status"):
             self.ov_settings_status.setText(status + ("" if installed or reason else " — cài ở trang 🌍 OmniVoice."))
+        self._refresh_vox()
         if hasattr(self, "chip_omni"):
             self.chip_omni.setText(("🟢" if installed else "⚪") + " OmniVoice")
             self.chip_omni.setToolTip("Bộ máy OmniVoice đã cài — bấm để mở trang" if installed
@@ -1493,7 +1729,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Đang có tác vụ chạy", "Hãy chờ tác vụ đang chạy xong rồi gỡ bộ máy.")
             return
         if QMessageBox.question(self, "Gỡ bộ máy OmniVoice",
-                                "Xóa bộ máy OmniVoice và các model đã tải để lấy lại dung lượng?\n\n"
+                                "Xóa bộ máy OmniVoice (gồm cả VoxCPM2 nếu đã cài) và các model đã tải để lấy lại dung lượng?\n\n"
                                 "Các giọng OmniVoice đã lưu được giữ lại và dùng tiếp được sau khi cài lại."
                                 ) != QMessageBox.StandardButton.Yes:
             return
@@ -1511,7 +1747,7 @@ class MainWindow(QMainWindow):
     def _design_lang_changed(self):
         cur = self.design_text.toPlainText().strip()
         if cur in DESIGN_TEXT.values() or not cur:
-            self.design_text.setPlainText(DESIGN_TEXT["en" if self.design_lang.currentData() == "en" else "vi"])
+            self.design_text.setPlainText(DESIGN_TEXT.get(self.design_lang.currentData(), DESIGN_TEXT["vi"]))
 
     def _design_instruct(self) -> str:
         return omni.build_instruct(c.currentData() for c in self.design_combos)
@@ -1528,7 +1764,7 @@ class MainWindow(QMainWindow):
         if problem:
             QMessageBox.warning(self, "Thuộc tính giọng chưa hợp lệ", problem)
             return
-        options = {**omni.gen_options(self.config), "duration": 0.0}
+        options = {**omni.gen_options(self.config), "duration": 0.0, "seed": 0}
         out = APP_DIR / "preview" / f"design_{datetime.now():%H%M%S}.wav"
         out.parent.mkdir(parents=True, exist_ok=True)
         cfg = dict(self.config)
@@ -1709,7 +1945,10 @@ class MainWindow(QMainWindow):
         return tiles
 
     def _usage_data(self) -> dict:
-        return usage.normalize(self.config.get("inworld_usage"))
+        raw = self.config.get("inworld_usage")
+        if raw is None or raw is not self._usage_memo[0]:
+            self._usage_memo = (raw, usage.normalize(raw))
+        return self._usage_memo[1]
 
     def _usage_settings_changed(self, plan_changed: bool = False):
         plan = self.usage_plan.currentData() or "on_demand"
@@ -1805,7 +2044,9 @@ class MainWindow(QMainWindow):
             "ℹ Inworld cập nhật trang Usage khoảng mỗi giờ, nên các lần đọc trong 1–2 giờ gần nhất được app tự cộng "
             "thêm. Nếu lệch, bấm 🔄 Đồng bộ lại.",
         ]))
-        self._refresh_usage_history(d)
+        self._usage_dirty = self.stack.currentIndex() != PAGE_USAGE      # charts and table: only when looked at
+        if not self._usage_dirty:
+            self._refresh_usage_history(d)
         # header chip + TTS page line
         if su["budget"] > 0:
             self.chip_usage.setText(f"💳 Inworld còn {su['left_pct']:.0f}%")
@@ -2143,7 +2384,16 @@ class MainWindow(QMainWindow):
                    "thư mục rồi bấm <b>➕ Thêm vào hàng chờ</b>, lặp lại cho từng file (mỗi file giữ cài đặt riêng), "
                    "rồi bấm <b>▶ Chạy hàng chờ</b>. Làm video bằng CapCut Draft Studio? Để bật "
                    "<b>⏱ Ghi mốc thời gian từng từ</b>: MP3 mang theo lúc từng từ được đọc nên đồ họa chữ hiện "
-                   "đúng lúc giọng nói tới.")
+                   "đúng lúc giọng nói tới. Mỗi dòng một giọng: thêm cột <b>voice</b> ghi tên giọng trong Thư viện (và cột "
+                   "<b>speed</b> nếu muốn). Sửa vài dòng trong Excel rồi chạy lại: app chỉ đọc lại <b>dòng đã sửa</b>. "
+                   "Dòng có dấu <b>⚠ Nghe lại</b> là dòng nên nghe thử; bấm <b>🎲 Đọc lại dòng chọn</b> để lấy bản khác.")
+            + f"<p style='color:{c['blue']}'><b>📖 Đọc sai tên riêng?</b> Mở <b>Từ điển phát âm</b> (trang Đọc văn bản hoặc Hàng "
+              "loạt), ghi từ gốc và cách đọc — dùng cho mọi giọng. Chèn khoảng nghỉ: viết <code>[pause 1s]</code> vào văn bản "
+              "hoặc ô Excel; đọc chậm/nhanh một đoạn: <code>[slow]…[/slow]</code>, <code>[fast]…[/fast]</code>. "
+              "<b>🎚 Cân âm lượng</b> đưa mọi file về cùng độ to.</p>"
+            + f"<p style='color:{c['cyan']}'><b>💎 VoxCPM2 hay 🌍 OmniVoice?</b> Cả hai miễn phí và chạy trên máy. VoxCPM2 được dùng "
+              "cho mục đích thương mại, âm thanh 48 kHz, 30 ngôn ngữ, cần khoảng 8 GB VRAM. OmniVoice có 600+ ngôn ngữ, nhẹ hơn, "
+              "nhưng model của nó chỉ cho dùng <b>phi thương mại</b>.</p>"
             + f"<p style='color:{c['violet']}'><b>📈 Mức dùng Inworld:</b> Inworld không cho app đọc số dư, nên ở trang "
               "<b>Mức dùng</b> bấm <b>🔄 Đồng bộ với Inworld</b> và chép vào: số dư ở trang <b>Billing</b>, số ký tự "
               "(tổng và từng model) ở trang <b>Usage</b>. App lấy đúng số đó làm mốc, tự cộng mỗi lần đọc sau đó, vẽ "
@@ -2175,15 +2425,15 @@ class MainWindow(QMainWindow):
         head.addWidget(label("📝  Nhật ký hoạt động", role="cardTitle", accent="cyan"))
         head.addStretch()
         head.addWidget(button("📋 Sao chép", size="small", tint="blue",
-                              slot=lambda: QGuiApplication.clipboard().setText(self.log_text.toPlainText())))
+                              slot=lambda: (self._flush_log(), QGuiApplication.clipboard().setText(self.log_text.toPlainText()))))
         head.addWidget(button("🧹 Xóa", size="small", tint="red", slot=lambda: self.log_text.clear()))
         self.log_toggle = button("▾ Thu gọn", size="small", tint="violet", slot=self._toggle_log)
         head.addWidget(self.log_toggle)
         lay.addLayout(head)
-        self.log_text = QTextEdit()
+        self.log_text = QPlainTextEdit()
         self.log_text.setObjectName("Log")
         self.log_text.setReadOnly(True)
-        self.log_text.document().setMaximumBlockCount(3000)
+        self.log_text.setMaximumBlockCount(3000)
         self.log_text.setMinimumHeight(48)
         lay.addWidget(self.log_text)
         return card
@@ -2212,15 +2462,31 @@ class MainWindow(QMainWindow):
             color = None
         safe = html.escape(message).replace("\n", "<br>")
         body = f"<span style='color:{color}'>{safe}</span>" if color else safe
-        self.log_text.append(f"<span style='color:{LOG_COLORS['time']}'>[{now}]</span> {body}")
-        sb = self.log_text.verticalScrollBar()
-        sb.setValue(sb.maximum())
-        self.status_label.setText(message.strip().splitlines()[0][:160] if message.strip() else "")
+        self._log_lines.append(f"<span style='color:{LOG_COLORS['time']}'>[{now}]</span> {body}")
+        self._log_status = message.strip().splitlines()[0][:160] if message.strip() else ""
+        if not self._log_timer.isActive():       # shown together every 80 ms: a busy batch must not redraw per line
+            self._log_timer.start(80)
         try:
-            with open(LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
-        except Exception:
-            pass
+            if self._log_file is None:
+                self._log_file = open(LOG_PATH, "a", encoding="utf-8")       # stays open: opening it is the slow part
+            self._log_file.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
+            self._log_file.flush()
+        except (OSError, ValueError):
+            self._log_file = None
+
+    def _flush_log(self):
+        lines, self._log_lines = self._log_lines[-3000:], []
+        if not lines:
+            return
+        sb = self.log_text.verticalScrollBar()
+        follow = sb.value() >= sb.maximum() - 4  # reading older lines? then stay there
+        self.log_text.setUpdatesEnabled(False)
+        for line in lines:
+            self.log_text.appendHtml(line)
+        self.log_text.setUpdatesEnabled(True)
+        if follow:
+            sb.setValue(sb.maximum())
+        self.status_label.setText(self._log_status)
 
     # ================================================================ theme
     def apply_theme(self, mode: str, save: bool = False):
@@ -2256,8 +2522,8 @@ class MainWindow(QMainWindow):
     def _recolor_tables(self):
         if hasattr(self, "voice_table"):
             self.refresh_voices()
-        for i, st in enumerate(getattr(self, "batch_state", [])):
-            self._paint_batch_status(i, st, None)
+        if hasattr(self, "batch_table"):
+            self._paint_all_rows()
         if hasattr(self, "queue_table"):
             self._refresh_queue()
 
@@ -2334,6 +2600,7 @@ class MainWindow(QMainWindow):
     def _live_config(self) -> dict:
         cfg = dict(self.config)
         cfg["inworld_base_url"] = self.iw_base.text().strip() or "https://api.inworld.ai"
+        cfg["_lexicon"] = [dict(e) for e in self.lexicon]        # a snapshot: edits do not change a running job
         return cfg
 
     def _refresh_chips(self):
@@ -2489,14 +2756,14 @@ class MainWindow(QMainWindow):
         model_combo.addItems(models)
         saved = self.config.get(f"model_{prov}")
         pick = next((m for m in (prev_model, saved) if m and m in models), None)
-        if not pick and prov == "OmniVoice" and saved:
+        if not pick and prov in FREE_PROVIDERS and saved:
             pick = saved                      # a checkpoint folder / another repo typed by the user
         if pick:
             model_combo.setCurrentText(pick)
         lo, hi = SPEED_RANGE.get(prov, (0.5, 2.0))
         speed.setRange(lo, hi)
         speed.setValue(float(self.config.get(f"speed_{prov}", 1.0)))
-        free = "   •   🆓 miễn phí" if prov == "OmniVoice" else ""
+        free = "   •   🆓 miễn phí" if prov in FREE_PROVIDERS else ""
         info.setText(f"🌐 {language_label(prov, voice.get('language'))}   •   ⚡ tốc độ {lo}–{hi}×{free}")
         tip = "Voice ID: " + voice.get("provider_voice_id", "")
         if voice.get("instruct"):
@@ -2505,7 +2772,7 @@ class MainWindow(QMainWindow):
             tip += "\nLời thoại mẫu: " + voice["ref_text"][:200]
         info.setToolTip(tip)
         model_combo.setToolTip("Tên model trên HuggingFace hoặc đường dẫn thư mục checkpoint trên máy."
-                               if prov == "OmniVoice" else "")
+                               if prov in FREE_PROVIDERS else "")
         self._sync_iw_options("tts" if combo is self.tts_voice else "batch")
 
     def _voice_from_combo(self, combo):
@@ -2550,7 +2817,7 @@ class MainWindow(QMainWindow):
         v = self._selected_voice()
         if not v:
             return
-        local = v.get("provider") == "OmniVoice"
+        local = v.get("provider") in FREE_PROVIDERS
         note = ("Giọng OmniVoice chỉ nằm trên máy này nên sẽ bị xóa hẳn, không lấy lại được." if local else
                 "Giọng trên tài khoản Inworld KHÔNG bị xóa, có thể lấy lại bằng ☁ Duyệt giọng Inworld.")
         if QMessageBox.question(
@@ -2668,25 +2935,28 @@ class MainWindow(QMainWindow):
         self._preview_voice(prov, v["provider_voice_id"], v.get("local_name", ""), v.get("language", ""),
                             f"{safe_filename(v.get('local_name', 'voice'))}_{v['uid'][:6]}")
 
-    def _preview_voice(self, prov: str, voice_id: str, name: str, language: str, stem: str):
+    def _preview_voice(self, prov: str, voice_id: str, name: str, language: str, stem: str, *, text: str = "",
+                       lexicon: list | None = None):
         if not self._provider_ready(prov):
             return
         lang = (language or "").lower()
-        text = PREVIEW_TEXT["en"] if lang.startswith("en") or lang == "english" else PREVIEW_TEXT["vi"]
+        own_text = bool(text)
+        text = text or PREVIEW_TEXT.get("en" if lang == "english" else lang[:2], PREVIEW_TEXT["vi"])
         out = APP_DIR / "preview" / f"{safe_filename(stem)}.mp3"
         out.parent.mkdir(parents=True, exist_ok=True)
         secrets, cfg = self._secrets(), self._live_config()
-        if prov == "OmniVoice":
-            model = self._ov_model()
+        cfg["word_timings"] = False
+        if lexicon is not None:
+            cfg["_lexicon"] = lexicon
+        if prov in FREE_PROVIDERS:
+            model = self._model_for(prov)
             voice = next((v for v in self.voice_store.list() if v.get("provider") == prov
                           and v.get("provider_voice_id") == voice_id), None)
-            options = {**self._ov_options(voice), "duration": 0.0}
-            if lang not in ("", "vi", "en"):
+            options = {**self._voice_options(voice or {"provider": prov}), "duration": 0.0}
+            if not own_text and lang[:2] not in ("", *PREVIEW_TEXT):
                 language = ""                 # the preview sentence is Vietnamese: let the model detect it
         else:
-            model = self.config.get(f"model_{prov}") or MODELS[prov][0]
-            if model not in MODELS[prov]:
-                model = MODELS[prov][0]
+            model = self._model_for(prov)
             options = {k: self.config.get(f"iw_{k}") for k in ("delivery", "enhance", "instruction")}
         self.log(f"▶ Đang tạo câu nghe thử cho “{name}” ({model})…")
 
@@ -2714,7 +2984,16 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.clone_language.setCurrentIndex(idx)
         self.clone_rules.setText("ℹ " + sample_hint(provider))
-        local = provider == "OmniVoice"
+        local = provider in FREE_PROVIDERS
+        vox = provider == "VoxCPM2"
+        self.clone_ref_text.setPlaceholderText("Chép đúng từng chữ → giống nhất • trống = chỉ mượn chất giọng" if vox
+                                               else "Đúng từng chữ trong mẫu • trống = máy tự chép")
+        self.clone_instruct.setPlaceholderText("Phong cách bằng tiếng Anh (tuỳ chọn): calm, slow storytelling" if vox
+                                               else "Instruct (tuỳ chọn), ví dụ: female, low pitch")
+        self.clone_instruct.setToolTip(
+            "Tả cách đọc bằng tiếng Anh. Khi có phong cách, VoxCPM2 chỉ mượn chất giọng của mẫu và bỏ qua lời thoại mẫu."
+            if vox else "Mô tả kèm theo giọng (giới tính, độ tuổi, cao độ, giọng địa phương…) bằng từ khoá của OmniVoice. "
+                        "Khớp với file mẫu thì clone ổn định hơn; thường để trống.")
         self.clone_ov_box.setVisible(local)
         self.clone_denoise.setVisible(not local)
         if self.clone_sample.text().strip():
@@ -2764,14 +3043,14 @@ class MainWindow(QMainWindow):
         self.config = self.config_store.save({"last_provider": provider})
         cfg = self._live_config()
         denoise = self.clone_denoise.isChecked()
-        local = provider == "OmniVoice"
+        local = provider in FREE_PROVIDERS
         ref_text = self.clone_ref_text.toPlainText().strip() if local else ""
         instruct = self.clone_instruct.text().strip() if local else ""
-        if omni.check_instruct(instruct):
+        if provider == "OmniVoice" and omni.check_instruct(instruct):
             QMessageBox.warning(self, "Instruct chưa hợp lệ", omni.check_instruct(instruct))
             self.clone_instruct.setFocus()
             return
-        ov_model = self._ov_model()
+        ov_model = self._model_for(provider)
         self.clone_button.setEnabled(False)
         self.clone_button.setText("⏳   Đang clone… (có thể mất 10–60 giây)")
         self.clone_busy.show()
@@ -2812,19 +3091,20 @@ class MainWindow(QMainWindow):
         self.clone_worker = self._run(job, ok, bad, finished=fin)
 
     def transcribe_sample(self):
-        """OmniVoice: let Whisper write the transcript of the sample so the user can check it."""
+        """Let Whisper write the transcript of the sample so the user can check it."""
+        prov = self.clone_provider.value()
         sample = self.clone_sample.text().strip().strip('"')
         if not sample or not Path(sample).is_file():
             QMessageBox.warning(self, "Thiếu file mẫu", "Hãy chọn file giọng mẫu (bước ②) trước.")
             return
-        if not self._provider_ready("OmniVoice"):
+        if not self._provider_ready(prov):
             return
-        cfg, model = dict(self.config), self._ov_model()
+        cfg, model = dict(self.config), self._model_for(prov)
         self.clone_transcribe.setEnabled(False)
         self.log("📝 Đang chép lời thoại của file mẫu (lần đầu phải tải model Whisper ~1,6 GB)…")
 
         def job(log, cancelled, progress):
-            return build_provider("OmniVoice", {}, cfg, log=log, cancel=cancelled).transcribe(sample, model=model)
+            return build_provider(prov, {}, cfg, log=log, cancel=cancelled).transcribe(sample, model=model)
 
         def ok(text):
             self.clone_ref_text.setPlainText(text)
@@ -2836,10 +3116,16 @@ class MainWindow(QMainWindow):
 
     # ================================================================ tts
     def _update_counter(self):
+        now = time.monotonic()
+        if self.tts_text.document().characterCount() > 4000 and now < self._count_next:
+            if not self._count_timer.isActive():     # long text: count at most a few times per second while typing
+                self._count_timer.start(250)
+            return
+        self._count_next = now + 0.25
         text = self.tts_text.toPlainText()
         n = len(text.strip())
         voice = self._voice_from_combo(self.tts_voice) if hasattr(self, "tts_voice") else None
-        limit = 500 if voice and voice.get("provider") == "OmniVoice" else 1800
+        limit = {"OmniVoice": 500, "VoxCPM2": 400}.get((voice or {}).get("provider"), 1800)
         parts = len(split_text(text, limit)) if n else 0
         secs = n / 14.0
         line = (f"🔤 {n:,} ký tự   •   🧩 {parts} đoạn   •   ⏱ ước tính ~{fmt_duration(secs)}"
@@ -2859,8 +3145,8 @@ class MainWindow(QMainWindow):
                                        f"({usage.fmt_int(su['chars_after'])} ký tự)  •  "
                                        "đồng bộ số dư ở 📈 Mức dùng để xem % còn lại")
             self.tts_usage.show()
-        elif voice and voice.get("provider") == "OmniVoice" and hasattr(self, "tts_usage"):
-            self.tts_usage.setText("🆓 OmniVoice: miễn phí • " + (f"bộ máy {omni.ENGINE.device}" if omni.ENGINE.device
+        elif voice and voice.get("provider") in FREE_PROVIDERS and hasattr(self, "tts_usage"):
+            self.tts_usage.setText(f"🆓 {voice['provider']}: miễn phí • " + (f"bộ máy {omni.ENGINE.device}" if omni.ENGINE.device
                                                                else "bộ máy tự bật ở lần đọc đầu"))
             self.tts_usage.show()
         elif hasattr(self, "tts_usage"):
@@ -2871,7 +3157,7 @@ class MainWindow(QMainWindow):
     def _opts_text(options: dict) -> str:
         if not options:
             return ""
-        if "num_step" in options:              # OmniVoice
+        if "num_step" in options:              # OmniVoice / VoxCPM2
             out = f", {options['num_step']} bước"
             if float(options.get("duration") or 0) > 0:
                 out += f", ép {options['duration']:g}s"
@@ -2940,11 +3226,11 @@ class MainWindow(QMainWindow):
         self.config = self.config_store.save({"last_output_dir": outdir, f"model_{prov}": model,
                                               f"speed_{prov}": speed})
         cfg, video = self._live_config(), self._video_settings()
-        options = self._iw_options("tts") if prov == "Inworld" else self._ov_options(voice)
+        options = self._voice_options(voice, "tts", model)
         if prov == "Inworld":
             self._save_iw_options("tts")
-            if model not in INSTRUCTION_MODELS:
-                options["instruction"] = ""
+        elif int(options.get("seed") or 0) <= 0:
+            options["seed"] = random.randrange(1, 2 ** 31)       # known, so the log can say how to get it again
         partial: list[int] = []
 
         self.tts_generate.setEnabled(False)
@@ -2960,7 +3246,7 @@ class MainWindow(QMainWindow):
             try:
                 return produce_outputs(provider=p, text=text, voice=voice, model=model, speed=speed, out_dir=outdir,
                                        name=stem, fmt=fmt, video=video, log=log, cancelled=cancelled,
-                                       progress=progress, options=options)
+                                       progress=progress, options=options, config=cfg)
             except BaseException as exc:
                 partial.append(int(getattr(exc, "chars_billed", 0) or 0))
                 raise
@@ -2969,13 +3255,17 @@ class MainWindow(QMainWindow):
             self._record_usage(prov, model, res.get("chars", 0))
             files = [p for p in (res["mp3"], res["mp4"]) if p]
             self.last_outputs = files
-            dur = probe_duration(res["audio"])
+            dur = res["seconds"]
             names = "  +  ".join(Path(f).name for f in files)
-            self.tts_result.setText(f"✅ Đã tạo: {names}   •   ⏱ {fmt_duration(dur)}\n📁 {outdir}")
-            self.tts_result.setStyleSheet(f"color:{STATUS_COLORS[self.mode]['ok']}; font-weight:600;")
+            notes = res.get("warnings") or []
+            self.tts_result.setText(f"✅ Đã tạo: {names}   •   ⏱ {fmt_duration(dur)}\n📁 {outdir}"
+                                    + (f"\n⚠ Nên nghe lại: {'; '.join(notes)}" if notes else ""))
+            self.tts_result.setStyleSheet(f"color:{STATUS_COLORS[self.mode]['warn' if notes else 'ok']}; font-weight:600;")
             self.tts_open_file.setEnabled(True)
             self.tts_progress.setValue(100)
-            self.log(f"✅ Đã tạo: {names} ({fmt_duration(dur)})")
+            self.log(f"✅ Đã tạo: {names} ({fmt_duration(dur)})" + (f"  🎲 {options['seed']}" if options.get("seed") else ""))
+            if notes:
+                self.log("⚠ Nên nghe lại: " + "; ".join(notes))
 
         def bad(err):
             self._record_usage(prov, model, sum(partial))
@@ -3014,50 +3304,55 @@ class MainWindow(QMainWindow):
             self._open_batch_file(self.batch_path, keep_sheet=True)
 
     def _open_batch_file(self, path: str, keep_sheet: bool = False):
-        from openpyxl import load_workbook
-
         prev_sheet = self.batch_sheet.currentText()
+        prev_cols = [c.currentText() for c in self._batch_cols()] if keep_sheet else None
         self.batch_path = path
         self.batch_file.setText(path)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            wb = load_workbook(path, read_only=True, data_only=True)
-            names = list(wb.sheetnames)
-            wb.close()
+            book = excel_io.Workbook(path)
+            sheet = prev_sheet if keep_sheet and prev_sheet in book.names else book.names[0]
+            book.rows(sheet)                     # the slow part, once; columns are then switched from memory
         except PermissionError:
+            QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "Không đọc được Excel", "File đang được mở/khóa bởi chương trình khác. Hãy đóng Excel rồi thử lại.")
             return
         except Exception as exc:
+            QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "Không đọc được Excel", str(exc))
             return
+        QApplication.restoreOverrideCursor()
+        self.batch_book = book
         self.batch_sheet.blockSignals(True)
         self.batch_sheet.clear()
-        self.batch_sheet.addItems(names)
-        if keep_sheet and prev_sheet in names:
-            self.batch_sheet.setCurrentText(prev_sheet)
+        self.batch_sheet.addItems(book.names)
+        self.batch_sheet.setCurrentText(sheet)
         self.batch_sheet.blockSignals(False)
-        self._batch_sheet_changed(self.batch_sheet.currentText())
-        self.log(f"📗 Đã mở Excel: {Path(path).name} ({len(names)} sheet)")
+        self._batch_sheet_changed(sheet, prev_cols)
+        self.log(f"📗 Đã mở Excel: {Path(path).name} ({len(book.names)} sheet)")
 
-    def _batch_sheet_changed(self, sheet):
-        from openpyxl import load_workbook
+    def _batch_cols(self) -> tuple:
+        return self.batch_text_col, self.batch_name_col, self.batch_voice_col, self.batch_speed_col
 
-        for c in (self.batch_text_col, self.batch_name_col):
+    def _batch_sheet_changed(self, sheet, keep: list[str] | None = None):
+        """Fill the column boxes and guess the right ones; `keep` = the texts chosen before a reload."""
+        cols = self._batch_cols()
+        for c in cols:
             c.blockSignals(True)
             c.clear()
         try:
-            if not self.batch_path or not sheet:
+            if not self.batch_path or not sheet or not self.batch_book:
                 return
-            wb = load_workbook(self.batch_path, read_only=True, data_only=True)
-            ws = wb[sheet]
-            first = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
-            wb.close()
-            headers = [str(v).strip() if v is not None else "" for v in first]
+            rows = self.batch_book.rows(sheet)
+            headers = self.batch_book.headers(sheet)
             self.batch_name_col.addItem("🔢 Tự đánh số (0001, 0002, …)", 0)
+            self.batch_voice_col.addItem("— Không dùng (1 giọng cho cả file) —", 0)
+            self.batch_speed_col.addItem("— Không dùng —", 0)
             for idx, h in enumerate(headers, 1):
                 col = chr(64 + idx) if idx <= 26 else f"#{idx}"
                 lbl = f"{col}: {h}" if h else f"Cột {col}"
-                self.batch_text_col.addItem(lbl, idx)
-                self.batch_name_col.addItem(lbl, idx)
+                for c in cols:
+                    c.addItem(lbl, idx)
             lower = [h.lower() for h in headers]
 
             def pick(combo, cands, offset):
@@ -3082,55 +3377,49 @@ class MainWindow(QMainWindow):
                 self.batch_name_col.setCurrentIndex(0)
             if self.batch_name_col.currentData() == self.batch_text_col.currentData():
                 self.batch_name_col.setCurrentIndex(0)
+            # voice / speed columns: only when the header says so AND every value makes sense, so that files which
+            # happen to have such a column keep working as before
+            voices = self.voice_store.list()
+            for i, h in enumerate(lower, 1):
+                if h in excel_io.VOICE_HEADERS and not self.batch_voice_col.currentData():
+                    names = excel_io.column_values(rows, i)
+                    if names and all(excel_io.find_voice(n, voices) for n in names):
+                        self.batch_voice_col.setCurrentIndex(i)
+                if h in excel_io.SPEED_HEADERS and not self.batch_speed_col.currentData():
+                    try:
+                        if any(excel_io.parse_speed(v) for v in excel_io.column_values(rows, i)):
+                            self.batch_speed_col.setCurrentIndex(i)
+                    except ValueError:
+                        pass
+            for c, text in zip(cols, keep or []):
+                if c.findText(text) >= 0:
+                    c.setCurrentText(text)
         except Exception as exc:
             self.log(f"❌ Lỗi đọc tiêu đề Excel: {exc}")
         finally:
-            for c in (self.batch_text_col, self.batch_name_col):
+            for c in cols:
                 c.blockSignals(False)
         self._batch_load_tasks()
 
     def _read_batch_tasks(self) -> list[dict]:
-        from openpyxl import load_workbook
-
         if not self.batch_path:
             raise RuntimeError("Chưa chọn file Excel.")
-        text_col = self.batch_text_col.currentData()
-        name_col = self.batch_name_col.currentData()
-        if not text_col:
+        if not self.batch_text_col.currentData():
             raise RuntimeError("Chưa chọn cột nội dung.")
-        wb = load_workbook(self.batch_path, read_only=True, data_only=True)
-        try:
-            ws = wb[self.batch_sheet.currentText()]
-            tasks, used = [], set()
-            for row_no, row in enumerate(ws.iter_rows(min_row=2, values_only=True), 2):
-                tv = row[text_col - 1] if text_col - 1 < len(row) else None
-                text = str(tv).strip() if tv is not None else ""
-                if not text:
-                    continue
-                if name_col:
-                    nv = row[name_col - 1] if name_col - 1 < len(row) else None
-                    base = safe_filename(nv, f"{len(tasks) + 1:04d}") if nv not in (None, "") else f"{len(tasks) + 1:04d}"
-                else:
-                    base = f"{len(tasks) + 1:04d}"
-                name, i = base, 2
-                while name.lower() in used:
-                    name = f"{base}_{i}"
-                    i += 1
-                used.add(name.lower())
-                tasks.append({"row_no": row_no, "text": text, "filename": name})
-            return tasks
-        finally:
-            wb.close()
+        if not self.batch_book or self.batch_book.path != self.batch_path or self.batch_book.changed():
+            self.batch_book = excel_io.Workbook(self.batch_path)         # saved again in Excel: read it again
+        return excel_io.tasks(self.batch_book.rows(self.batch_sheet.currentText()),
+                              *(c.currentData() or 0 for c in self._batch_cols()))
 
     def _batch_load_tasks(self):
         if self.batch_worker and self.batch_worker.isRunning():
             return
         try:
-            self.batch_tasks = self._read_batch_tasks() if self.batch_path else []
+            tasks = self._read_batch_tasks() if self.batch_path else []
         except Exception as exc:
-            self.batch_tasks = []
+            tasks = []
             self.log(f"❌ Lỗi đọc Excel: {exc}")
-        self._fill_batch_table(self.batch_tasks)
+        self._fill_batch_table(tasks)
         self.batch_progress.setValue(0)
         self.batch_retry.setEnabled(False)
         self._apply_row_selection()
@@ -3138,25 +3427,40 @@ class MainWindow(QMainWindow):
     def _fill_batch_table(self, tasks: list[dict]):
         self.batch_tasks = tasks
         self.batch_state = ["pending"] * len(tasks)
+        self.batch_detail = [""] * len(tasks)
+        self.batch_notes = {}
+        self._painted: list = [None] * len(tasks)
         t = self.batch_table
+        extra = any("voice_name" in x or "speed_raw" in x for x in tasks)
+        t.setUpdatesEnabled(False)
+        t.blockSignals(True)
+        t.setRowCount(0)                         # new cells go into an empty table: much faster than replacing
         t.setRowCount(len(tasks))
+        t.setColumnHidden(B_VOICE, not extra)
+        center, bold = Qt.AlignmentFlag.AlignCenter, None
         for i, task in enumerate(tasks):
             task["stt"] = i + 1
-            preview = task["text"].replace("\n", " ")
+            preview = task["text"][:400].replace("\n", " ")
             vals = [str(i + 1), str(task["row_no"]), task["filename"],
                     preview[:160] + ("…" if len(preview) > 160 else ""),
-                    f"{len(task['text']):,}".replace(",", "."), ""]
+                    f"{len(task['text']):,}".replace(",", "."), "",
+                    " • ".join(x for x in (task.get("voice_name") or "(giọng chung)",
+                                           f"{task['speed_raw']}×" if task.get("speed_raw") else "") if x) if extra else ""]
             for c, val in enumerate(vals):
                 it = QTableWidgetItem(val)
                 if c == B_TEXT:
                     it.setToolTip(task["text"][:1500])
-                if c in (B_STT, B_ROW, B_CHARS):
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                elif c in (B_STT, B_ROW, B_CHARS):
+                    it.setTextAlignment(center)
                 if c == B_STT:
-                    f = it.font()
-                    f.setBold(True)
-                    it.setFont(f)
+                    if bold is None:
+                        bold = it.font()
+                        bold.setBold(True)
+                    it.setFont(bold)
                 t.setItem(i, c, it)
+        t.blockSignals(False)
+        t.setUpdatesEnabled(True)
+        self._sync_row_buttons()
 
     def _selection_error(self) -> str:
         try:
@@ -3179,7 +3483,7 @@ class MainWindow(QMainWindow):
         for i in range(n):
             if self.batch_state[i] in ("pending", "unselected"):
                 self.batch_state[i] = "pending" if (i in self.batch_selected or err) else "unselected"
-                self._paint_batch_status(i, self.batch_state[i], "")
+        self._paint_all_rows()
         sc = STATUS_COLORS[self.mode]
         if err:
             self.batch_rows_hint.setText("⚠ " + err)
@@ -3190,37 +3494,118 @@ class MainWindow(QMainWindow):
         else:
             self.batch_rows_hint.setText("")
             self.batch_rows_hint.setStyleSheet("")
+        self.batch_rows_hint.setVisible(bool(self.batch_rows_hint.text()))
         self._update_tiles()
         if self.batch_path:
             chars = sum(len(self.batch_tasks[i]["text"]) for i in self.batch_selected)
+            paid = self._paid_chars()
             msg = f"Sẵn sàng: {len(self.batch_selected)}/{n} dòng • ~{fmt_duration(chars / 14)} audio"
             voice = self._voice_from_combo(self.batch_voice)
-            if voice and voice.get("provider") == "Inworld" and chars:
-                model = self.batch_model.currentText().strip() or MODELS["Inworld"][0]
-                cost = usage.cost_of(chars, model, self._usage_data()["plan"])
-                msg += f" • 💵 ~{usage.fmt_usd(cost)} ({model})"
+            if paid:
+                model = (self.batch_model.currentText().strip() if voice and voice.get("provider") == "Inworld"
+                         else self._model_for("Inworld")) or MODELS["Inworld"][0]
+                cost = usage.cost_of(paid, model, self._usage_data()["plan"])
+                money = usage.fmt_usd(cost)
+                msg += f" • 💵 {'' if money.startswith('<') else '~'}{money} ({model})"
             self.batch_status.setText(msg + ".")
 
+    def _paid_chars(self) -> int:
+        """Characters of the chosen rows that an Inworld voice will read."""
+        voice = self._voice_from_combo(self.batch_voice)
+        default = (voice or {}).get("provider") == "Inworld"
+        if not self.batch_voice_col.currentData():
+            return sum(len(self.batch_tasks[i]["text"]) for i in self.batch_selected) if default else 0
+        voices, seen, total = self.voice_store.list(), {}, 0
+        for i in self.batch_selected:
+            name = self.batch_tasks[i].get("voice_name") or ""
+            if name not in seen:
+                found = excel_io.find_voice(name, voices) if name else None
+                seen[name] = (found["provider"] == "Inworld") if found else default
+            total += len(self.batch_tasks[i]["text"]) if seen[name] else 0
+        return total
+
+    def _paint_all_rows(self):
+        self.batch_table.setUpdatesEnabled(False)
+        for i, st in enumerate(self.batch_state):
+            self._paint_batch_status(i, st, None)
+        self.batch_table.setUpdatesEnabled(True)
+
     def _paint_batch_status(self, i: int, state: str, detail: str | None):
-        if i >= self.batch_table.rowCount():
+        """detail None = keep the text the row had. Nothing is touched when the cell already looks like that."""
+        t = self.batch_table
+        if i >= t.rowCount():
             return
-        it = self.batch_table.item(i, B_STATUS)
-        if it is None:
-            it = QTableWidgetItem()
-            self.batch_table.setItem(i, B_STATUS, it)
         if detail is not None:
-            txt = STATUS_TEXT.get(state, state) + (f"  {detail}" if detail and state != "pending" else "")
-            it.setText(txt)
-            it.setToolTip(detail or "")
-        color = STATUS_COLORS[self.mode].get(state, STATUS_COLORS[self.mode]["pending"])
-        it.setForeground(QColor(color))
-        stt = self.batch_table.item(i, B_STT)
-        if stt is not None:
-            stt.setForeground(QColor(STATUS_COLORS[self.mode]["pending"] if state == "unselected"
-                                     else self.batch_table.palette().text().color()))
+            self.batch_detail[i] = detail if state != "pending" else ""
+        notes = self.batch_notes.get(i) if state == "ok" else None
+        look = (state, self.batch_detail[i], tuple(notes or ()), self.mode)
+        if self._painted[i] == look:
+            return
+        old, self._painted[i] = self._painted[i], look
+        colors, detail = STATUS_COLORS[self.mode], self.batch_detail[i]
+        it = t.item(i, B_STATUS)
+        if notes:
+            text, tip = f"⚠ Nghe lại: {'; '.join(notes)}  •  {detail}", "Nên nghe lại:\n• " + "\n• ".join(notes) + f"\n\n{detail}"
+        else:
+            text, tip = STATUS_TEXT.get(state, state) + (f"  {detail}" if detail else ""), detail
+        t.blockSignals(True)
+        it.setText(text)
+        it.setToolTip(tip)
+        it.setForeground(QColor(colors["warn"] if notes else colors.get(state, colors["pending"])))
         f = it.font()
         f.setBold(state in ("ok", "error", "running"))
         it.setFont(f)
+        if old is None or (old[0] == "unselected") != (state == "unselected") or old[3] != self.mode:
+            # None = the text colour of the stylesheet (the palette's own is black, unreadable on the dark theme)
+            t.item(i, B_STT).setData(Qt.ItemDataRole.ForegroundRole,
+                                     QColor(colors["pending"]) if state == "unselected" else None)
+        t.blockSignals(False)
+        t.viewport().update()
+
+    # ---- rows picked in the table
+    def _picked_rows(self) -> list[int]:
+        return sorted({x.row() for x in self.batch_table.selectionModel().selectedRows()})
+
+    def _sync_row_buttons(self):
+        busy = bool(self.batch_worker and self.batch_worker.isRunning()) or self._queue_running()
+        picked = bool(self._picked_rows())
+        self.batch_again.setEnabled(picked and not busy)
+        self.batch_play.setEnabled(picked)
+        n = len(self.batch_notes)
+        self.batch_pick_notes.setEnabled(n > 0)
+        self.batch_pick_notes.setText(f"⚠ Chọn dòng cần nghe lại ({n})" if n else "⚠ Chọn dòng cần nghe lại")
+
+    def select_noted(self):
+        t = self.batch_table
+        t.blockSignals(True)
+        t.clearSelection()
+        model = t.selectionModel()
+        flags = model.SelectionFlag.Select | model.SelectionFlag.Rows
+        for i in sorted(self.batch_notes):
+            model.select(t.model().index(i, 0), flags)
+        t.blockSignals(False)
+        if self.batch_notes:
+            t.scrollToItem(t.item(min(self.batch_notes), 0))
+        self._sync_row_buttons()
+
+    def _row_file(self, i: int) -> str:
+        folder = Path(self.batch_shown_dir or self.batch_output_dir.text().strip())
+        name = self.batch_tasks[i]["filename"]
+        return next((str(folder / f"{name}{e}") for e in (".mp3", ".mp4") if (folder / f"{name}{e}").is_file()), "")
+
+    def play_selected(self):
+        rows = self._picked_rows()
+        if rows:
+            path = self._row_file(rows[0])
+            if path:
+                self.open_path(path)
+            else:
+                self.log(f"⚠ Dòng {rows[0] + 1} chưa có file trong thư mục lưu.")
+
+    def reread_selected(self):
+        rows = self._picked_rows()
+        if rows and not self._busy_batch():
+            self.start_batch(rows=rows)
 
     def _update_tiles(self):
         st = self.batch_state
@@ -3246,11 +3631,12 @@ class MainWindow(QMainWindow):
         wb = Workbook()
         ws = wb.active
         ws.title = "TTS"
-        ws.append(["filename", "text"])
+        ws.append(["filename", "text", "voice", "speed"])
         rows = [
-            ("0001", "Xin chào các bạn, chào mừng đến với kênh của mình."),
-            ("0002", "Hôm nay chúng ta sẽ cùng tìm hiểu cách tạo giọng đọc tự động từ file Excel."),
-            ("0003", "Mỗi dòng trong file này sẽ trở thành một file âm thanh hoặc video riêng."),
+            ("0001", "Xin chào các bạn, [pause 1s] chào mừng đến với kênh của mình.", "", ""),
+            ("0002", "Hôm nay chúng ta sẽ cùng tìm hiểu cách tạo giọng đọc tự động từ file Excel.", "", ""),
+            ("0003", "Cột voice: ghi tên một giọng trong Thư viện nếu muốn dòng này đọc bằng giọng khác. Cột speed: ví dụ 0.95. "
+                     "Để trống cả hai thì dùng giọng và tốc độ chọn trong app.", "", ""),
         ]
         for r in rows:
             ws.append(list(r))
@@ -3260,6 +3646,7 @@ class MainWindow(QMainWindow):
             c.alignment = Alignment(horizontal="center")
         ws.column_dimensions["A"].width = 14
         ws.column_dimensions["B"].width = 90
+        ws.column_dimensions["C"].width = 24
         for row in ws.iter_rows(min_row=2):
             row[0].number_format = "@"
             row[1].alignment = Alignment(wrap_text=True, vertical="top")
@@ -3271,18 +3658,52 @@ class MainWindow(QMainWindow):
         self.log(f"📥 Đã tạo file mẫu: {path}")
         self._open_batch_file(path)
 
-    def _batch_job(self, only_failed: bool = False) -> dict | None:
-        """Read and check the batch form; a job dict (all the settings of one run) or None after a message."""
+    def _resolve_rows(self, indices: list[int], voice: dict, model: str) -> str:
+        """Turn the voice / speed columns into settings on each task. Returns what is wrong, '' = fine."""
+        voices, unknown, bad = self.voice_store.list(), {}, []
+        cache: dict[str, dict | None] = {}
+        for i in indices:
+            task = self.batch_tasks[i]
+            for k in ("voice", "model", "speed", "options"):
+                task.pop(k, None)
+            name = task.get("voice_name") or ""
+            if name:
+                if name not in cache:
+                    cache[name] = excel_io.find_voice(name, voices)
+                own = cache[name]
+                if not own:
+                    unknown.setdefault(name, []).append(str(task["row_no"]))
+                elif own["uid"] != voice["uid"]:
+                    prov = own["provider"]
+                    task.update(voice=own, model=model if prov == voice["provider"] else self._model_for(prov))
+                    task["options"] = self._voice_options(own, "batch", task["model"])
+            try:
+                speed = excel_io.parse_speed(task.get("speed_raw"))
+            except ValueError as exc:
+                bad.append(f"dòng {task['row_no']}: {exc}")
+                continue
+            if speed:
+                lo, hi = SPEED_RANGE[(task.get("voice") or voice)["provider"]]
+                task["speed"] = max(lo, min(hi, speed))
+        lines = [f"• Không có giọng “{n}” trong Thư viện (dòng Excel {', '.join(r[:8])}{'…' if len(r) > 8 else ''})"
+                 for n, r in unknown.items()] + [f"• {b}" for b in bad[:8]]
+        return "\n".join(lines[:12])
+
+    def _batch_job(self, only_failed: bool = False, only_rows: list[int] | None = None) -> dict | None:
+        """Read and check the batch form; a job dict (all the settings of one run) or None after a message.
+        only_rows = read exactly these rows of the table again."""
         voice = self._voice_from_combo(self.batch_voice)
         if not voice:
             QMessageBox.warning(self, "Chưa có giọng", "Hãy chọn giọng cho chạy hàng loạt.")
             return None
-        if not only_failed:
+        if not only_failed and only_rows is None:
             self._batch_load_tasks()
         if not self.batch_tasks:
             QMessageBox.warning(self, "Chưa có dữ liệu", "Hãy chọn file Excel có ít nhất 1 dòng nội dung.")
             return None
-        if only_failed:
+        if only_rows is not None:
+            indices = [i for i in only_rows if i < len(self.batch_tasks)]
+        elif only_failed:
             indices = [i for i, s in enumerate(self.batch_state) if s in ("error", "stopped")]
             if not indices:
                 QMessageBox.information(self, "Không có dòng lỗi", "Không có dòng nào cần chạy lại.")
@@ -3299,6 +3720,8 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Chưa chọn dòng", "Không có dòng nào được chọn để chạy.")
                 return None
         out_dir = self.batch_output_dir.text().strip()
+        if (only_failed or only_rows is not None) and self.batch_shown_dir:
+            out_dir = self.batch_shown_dir           # rows made again belong next to the others
         if not out_dir:
             QMessageBox.warning(self, "Thiếu thư mục", "Hãy chọn thư mục lưu file.")
             return None
@@ -3316,28 +3739,35 @@ class MainWindow(QMainWindow):
             return None
         model = self.batch_model.currentText().strip() or MODELS[prov][0]
         speed = self.batch_speed.value()
+        problem = self._resolve_rows(indices, voice, model)
+        if problem:
+            QMessageBox.warning(self, "Cột giọng / tốc độ chưa đúng", problem)
+            return None
+        for other in dict.fromkeys(self.batch_tasks[i]["voice"]["provider"] for i in indices
+                                   if self.batch_tasks[i].get("voice")):
+            if not self._provider_ready(other):
+                return None
         self.config = self.config_store.save({
             "batch_output_dir": out_dir, "batch_threads": self.batch_threads.value(),
             "batch_skip_existing": self.batch_skip.isChecked(), "batch_merge_all": self.batch_merge.isChecked(),
             f"model_{prov}": model, f"speed_{prov}": speed, "batch_rows": self.batch_rows.text().strip(),
         })
-        options = self._iw_options("batch") if prov == "Inworld" else self._ov_options(voice)
+        options = self._voice_options(voice, "batch", model)
         if prov == "Inworld":
             self._save_iw_options("batch")
-            if model not in INSTRUCTION_MODELS:
-                options["instruction"] = ""
-        rows = "" if only_failed or len(indices) == len(self.batch_tasks) else self.batch_rows.text().strip()
+        again = only_failed or only_rows is not None
+        rows = "" if again or len(indices) == len(self.batch_tasks) else self.batch_rows.text().strip()
         return {
             "path": self.batch_path, "sheet": self.batch_sheet.currentText(), "tasks": self.batch_tasks,
             "indices": indices, "rows": rows, "voice": voice, "model": model, "speed": speed, "out_dir": out_dir,
             "fmt": fmt, "video": self._video_settings(), "threads": self.batch_threads.value(),
-            "skip": self.batch_skip.isChecked(), "merge": self.batch_merge.isChecked() and not only_failed,
+            "skip": self.batch_skip.isChecked(), "merge": self.batch_merge.isChecked() and not again,
             "merge_name": safe_filename(Path(self.batch_path).stem + "_GOP"), "options": options,
-            "retry": only_failed,
+            "retry": again, "force": only_rows is not None,
         }
 
-    def start_batch(self, only_failed: bool = False):
-        job = self._batch_job(only_failed)
+    def start_batch(self, only_failed: bool = False, rows: list[int] | None = None):
+        job = self._batch_job(only_failed, rows)
         if job:
             self._run_batch_job(job)
 
@@ -3349,12 +3779,14 @@ class MainWindow(QMainWindow):
             for i in range(len(self.batch_tasks)):
                 if i not in self.batch_selected:
                     self.batch_state[i] = "unselected"
-                    self._paint_batch_status(i, "unselected", "")
         indices = job["indices"]
         self.batch_map = indices
+        self.batch_shown_dir = job["out_dir"]
         for i in indices:
             self.batch_state[i] = "pending"
-            self._paint_batch_status(i, "pending", "")
+            self.batch_detail[i] = ""
+            self.batch_notes.pop(i, None)
+        self._paint_all_rows()
         self._update_tiles()
         self.batch_progress.setRange(0, len(indices))
         self.batch_progress.setValue(0)
@@ -3374,16 +3806,19 @@ class MainWindow(QMainWindow):
             tasks=[job["tasks"][i] for i in indices], voice=voice, model=job["model"], speed=job["speed"],
             out_dir=job["out_dir"], fmt=job["fmt"], video=job["video"], threads=job["threads"],
             skip_existing=job["skip"], merge_all=job["merge"], merge_name=job["merge_name"],
-            secrets=self._secrets(), config=self._live_config(), options=job["options"], parent=self,
+            secrets=self._secrets(), config=self._live_config(), options=job["options"],
+            force=job.get("force", False), parent=self,
         )
         self.batch_worker.log.connect(self.log)
         self.batch_worker.usage.connect(self._record_usage)
         self.batch_worker.row_status.connect(self._batch_row_status)
+        self.batch_worker.row_note.connect(self._batch_row_note)
         self.batch_worker.progress.connect(self._batch_progress)
         self.batch_worker.finished_summary.connect(self._batch_done)
         self.batch_worker.finished.connect(self._batch_finished)
         self.workers.add(self.batch_worker)
         self.batch_worker.start()
+        self._sync_row_buttons()
 
     def _batch_row_status(self, sub_idx: int, state: str, detail: str):
         if sub_idx >= len(self.batch_map):
@@ -3394,6 +3829,13 @@ class MainWindow(QMainWindow):
         if state == "running":
             self.batch_table.scrollToItem(self.batch_table.item(i, 0))
         self._update_tiles()
+
+    def _batch_row_note(self, sub_idx: int, notes: list):
+        if sub_idx < len(self.batch_map):
+            i = self.batch_map[sub_idx]
+            self.batch_notes[i] = list(notes)
+            self._paint_batch_status(i, self.batch_state[i], None)
+            self._sync_row_buttons()
 
     def _batch_progress(self, done: int, total: int):
         self.batch_progress.setRange(0, max(total, 1))
@@ -3413,6 +3855,8 @@ class MainWindow(QMainWindow):
         msg = f"Thành công {s.get('ok', 0)} • Lỗi {s.get('error', 0)} • Bỏ qua {s.get('skipped', 0)}"
         if s.get("stopped"):
             msg += f" • Dừng {s['stopped']}"
+        if s.get("notes"):
+            msg += f" • ⚠ {s['notes']} dòng nên nghe lại"
         head = "⏹ Đã dừng" if s.get("cancelled") else "🎉 Hoàn tất"
         self.batch_status.setText(f"{head}: {msg}")
         self.log(("⏹ " if s.get("cancelled") else "✅ ") + f"Batch xong — {msg}")
@@ -3424,7 +3868,9 @@ class MainWindow(QMainWindow):
             extra = ("\n\n🔗 File gộp:\n" + "\n".join(Path(m).name for m in s["merged"])) if s.get("merged") else ""
             box = QMessageBox(QMessageBox.Icon.Information, "Hoàn tất hàng loạt",
                               f"✅ Thành công: {s.get('ok', 0)}\n❌ Lỗi: {s.get('error', 0)}\n"
-                              f"⏭ Bỏ qua: {s.get('skipped', 0)}{extra}", parent=self)
+                              f"⏭ Bỏ qua: {s.get('skipped', 0)}"
+                              + (f"\n⚠ Nên nghe lại: {s['notes']} dòng (bấm “⚠ Chọn dòng cần nghe lại”)" if s.get("notes")
+                                 else "") + extra, parent=self)
             open_btn = box.addButton("📂 Mở thư mục", QMessageBox.ButtonRole.AcceptRole)
             box.addButton("Đóng", QMessageBox.ButtonRole.RejectRole)
             box.exec()
@@ -3440,6 +3886,7 @@ class MainWindow(QMainWindow):
         if self._queue_running():
             self._queue_next()
         self._sync_queue_buttons()
+        self._sync_row_buttons()
 
     def stop_batch(self):
         if self.batch_worker and self.batch_worker.isRunning():
@@ -3474,7 +3921,7 @@ class MainWindow(QMainWindow):
         s = job.get("summary")
         if job["status"] == "done" and s:
             text = f"✅ {s.get('ok', 0)}  ❌ {s.get('error', 0)}  ⏭ {s.get('skipped', 0)}"
-            return text + (f"  ⏹ {s['stopped']}" if s.get("stopped") else "")
+            return text + (f"  ⏹ {s['stopped']}" if s.get("stopped") else "") + (f"  ⚠ {s['notes']}" if s.get("notes") else "")
         if job["status"] == "error" and job.get("message"):
             return "❌ " + job["message"]
         return self.QUEUE_TEXT.get(job["status"], job["status"])
@@ -3564,7 +4011,10 @@ class MainWindow(QMainWindow):
         if not self.queue_jobs:
             QMessageBox.information(self, "Hàng chờ trống", "Hãy bấm ➕ để thêm ít nhất 1 file vào hàng chờ.")
             return
-        for prov in dict.fromkeys(job["voice"]["provider"] for job in self.queue_jobs):
+        used = [job["voice"]["provider"] for job in self.queue_jobs]
+        used += [job["tasks"][i]["voice"]["provider"] for job in self.queue_jobs for i in job["indices"]
+                 if job["tasks"][i].get("voice")]
+        for prov in dict.fromkeys(used):
             if not self._provider_ready(prov):
                 return
         for job in self.queue_jobs:
@@ -3763,7 +4213,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         running = [w for w in list(self.workers) if w.isRunning()]
-        if running and not self._quitting_for_update:
+        if any(not getattr(w, "quiet", False) for w in running) and not self._quitting_for_update:
             if QMessageBox.question(self, "Đang xử lý",
                                     "Vẫn còn tác vụ đang chạy. Dừng lại và thoát?") != QMessageBox.StandardButton.Yes:
                 e.ignore()
@@ -3774,6 +4224,10 @@ class MainWindow(QMainWindow):
             for w in running:
                 w.wait(8000)
         omni.ENGINE.stop()
+        self._flush_log()
+        if self._log_file:
+            self._log_file.close()
+            self._log_file = None
         try:
             self.config_store.save({"window_geometry": bytes(self.saveGeometry().toBase64()).decode("ascii")})
         except Exception:

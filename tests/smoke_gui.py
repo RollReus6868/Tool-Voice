@@ -54,7 +54,7 @@ import dialogs, omni, providers
 REAL_BUILD = providers.build_provider
 # Inworld is faked; OmniVoice goes through the real provider and the (fake-mode) engine process
 workers.build_provider = main.build_provider = dialogs.build_provider = (
-    lambda name, *a, **k: REAL_BUILD(name, *a, **k) if name == "OmniVoice" else FakeProv())
+    lambda name, *a, **k: REAL_BUILD(name, *a, **k) if name != "Inworld" else FakeProv())
 # settings from 2.1: old default model, before the 2.2 migration; auto-sync tested explicitly below
 storage.ConfigStore().save({"model_Inworld": "inworld-tts-2", "defaults_rev": 0, "inworld_auto_sync": False})
 
@@ -77,7 +77,7 @@ def wait_workers(limit=30):
 w.open_path = lambda path: None
 
 # ================= 3.0: MiniMax removed, OmniVoice added
-assert w.stack.count() == 9 and len(main.NAV) == 9
+assert w.stack.count() == 10 and len(main.NAV) == 10
 assert [v["uid"] for v in vs.list()] == ["u2", "u3"], vs.list()            # the MiniMax voice was dropped...
 assert (storage.APP_DIR / "voices_removed.json").exists()                   # ...and kept in a backup file
 assert storage.ConfigStore().load()["defaults_rev"] == 3
@@ -467,10 +467,115 @@ assert w.ov_fields["pause_comma"].value() == 1.0                      # each car
 w._ov_reset(pause=True); pump()
 assert w.ov_fields["pause_comma"].value() == 0.25 and w.ov_fields["pause_period"].value() == 0.5
 
+# ================= 3.4: dictionary, pauses, checks, loudness, voice column, VoxCPM2, smooth big tables
+def run_batch_and_wait(limit=120):
+    t0 = time.time()
+    while (w.batch_worker.isRunning() or not w.batch_run.isEnabled()) and time.time() - t0 < limit: pump(2)
+    pump()
+# dictionary dialog: add, reload, trial line, import, delete; the button shows how many entries are on
+dlg = dialogs.PronunciationDialog([], vs.list(), w, language="en-US", voice_id="x", speak=lambda *a: None); dlg.show(); pump()
+dlg.term.setText("Nebuchadnezzar"); dlg.say.setText("neb-uh-kuhd-NEZ-er"); dlg._store()
+dlg._store(); assert "từ gốc" in dlg.err.text(), dlg.err.text()
+dlg.term.setText("read"); dlg.say.setText("red"); dlg.before.setText("have, has"); dlg.lang.setCurrentIndex(dlg.lang.findData("en")); dlg._store()
+assert len(dlg.entries) == 2 and dlg.table.rowCount() == 2 and dlg.current is None
+dlg.trial.setText("Nebuchadnezzar and I have read it."); pump()
+assert "neb-uh-kuhd-NEZ-er and I have red it." in dlg.result.text(), dlg.result.text()
+dlg.table.selectRow(0); pump(); assert dlg.term.text() == "Nebuchadnezzar" and "Cập nhật" in dlg.save_btn.text()
+dlg.say.setText("neb-uh-kuhd-NEZZ-er"); dlg._store(); assert dlg.entries[0]["say"] == "neb-uh-kuhd-NEZZ-er" and len(dlg.entries) == 2
+shot("dialog_dictionary", dlg)
+import speech
+speech.export_file(str(tmp / "tu_dien.xlsx"), [{"term": "Elisha", "say": "ee-LIE-shuh"}, {"term": "read", "say": "RED", "lang": "en", "before": "have, has"}])
+dlg.load_file(str(tmp / "tu_dien.xlsx")); assert len(dlg.entries) == 3 and "Thêm 1 mục, cập nhật 1" in dlg.err.text(), dlg.err.text()
+dlg.search.setText("elis"); pump(); assert dlg.table.rowCount() == 1
+dlg.table.selectRow(0); pump(); dlg._delete(); assert len(dlg.entries) == 2
+dlg.search.setText(""); dlg.table.item(1, 0).setCheckState(main.Qt.CheckState.Unchecked); assert dlg.entries[1]["on"] is False
+dlg.term.setText("Bước"); dlg.say.setText("Buốc"); dlg._finish()              # typed but not added: kept
+assert len(dlg.entries) == 3 and dlg.entries[-1]["term"] == "Bước", dlg.entries
+w.set_dictionary(dlg.entries); assert "(2)" in w.dict_buttons[0].text() and len(storage.load_pronunciation()) == 3
+# one look at the page: a voice column, a speed column, [pause] and the dictionary, two providers in one file
+w.voice_store.add({"uid": "vx", "local_name": "Vox kể chuyện", "provider": "VoxCPM2", "provider_voice_id": "vx_test", "language": "es", "ref_text": "hola", "created_at": now})
+shutil.copyfile(omni.voice_wav(ov[0]["provider_voice_id"]), omni.voice_wav("vx_test")); w.refresh_voices()
+xl4 = tmp / "nhieu_giong.xlsx"
+def write4(third="Dòng ba do giọng Vox đọc."):
+    wb = Workbook(); ws = wb.active; ws.append(["filename", "text", "Giọng", "Tốc độ"])
+    ws.append(["n1", "Dòng một [pause 1s] có nghỉ.", "", ""]); ws.append(["n2", "Bước hai đọc nhanh hơn.", "Giọng nam MC", "1.2"])
+    ws.append(["n3", third, "vox KỂ chuyện", ""]); wb.save(xl4)
+write4()
+w.go(main.PAGE_BATCH); w.batch_voice.setCurrentIndex(w.batch_voice.findData(OV)); w._open_batch_file(str(xl4)); w.batch_rows.setText(""); pump()
+assert w.batch_voice_col.currentText().endswith("Giọng") and w.batch_speed_col.currentText().endswith("Tốc độ")
+assert not w.batch_table.isColumnHidden(main.B_VOICE) and w.batch_table.item(2, main.B_VOICE).text() == "vox KỂ chuyện"
+out4 = tmp / "out_34"; w.batch_output_dir.setText(str(out4)); w.batch_skip.setChecked(True); w.batch_format.buttons["mp3"].click()
+w.batch_loudness.setCurrentIndex(w.batch_loudness.findData("-16")); pump()
+assert w.tts_loudness.currentData() == "-16" and storage.ConfigStore().load()["loudness"] == "-16"
+REQS.clear(); omni.ENGINE.request = _spy; w.batch_threads.setValue(1)
+w.start_batch(); run_batch_and_wait()
+assert w.batch_state == ["ok"] * 3, (w.batch_state, w.batch_detail)
+sent = [r for r in REQS if r["cmd"] in ("tts", "vox_tts")]
+assert [r["text"] for r in sent if r["cmd"] == "tts"][:2] == ["Dòng một", "có nghỉ."] and all(r["seed"] > 0 for r in sent), sent
+assert next(r for r in sent if "hai" in r["text"])["speed"] == 1.2 and "Buốc hai" in " ".join(r["text"] for r in sent)
+vx = next(r for r in sent if r["cmd"] == "vox_tts"); assert vx["audio"].endswith("vx_test.wav") and vx["ref_text"] == "hola"
+assert abs(main.quality.measure(str(out4 / "n1.mp3"))[0] + 16) < 1.2
+# again: everything is skipped; one corrected row in Excel: only that row is read
+w.start_batch(); run_batch_and_wait(); assert w.batch_state == ["skipped"] * 3, w.batch_state
+time.sleep(0.05); write4("Dòng ba đã được sửa lại."); REQS.clear()
+w.start_batch(); run_batch_and_wait(); assert w.batch_state == ["skipped", "skipped", "ok"], w.batch_state
+assert [r["text"] for r in REQS if r["cmd"] == "vox_tts"] == ["Dòng ba đã được sửa lại."], REQS
+# read chosen rows again with another seed; notes select the rows worth listening to
+w.batch_table.selectRow(0); pump(); assert w.batch_again.isEnabled() and w._row_file(0).endswith("n1.mp3")
+REQS.clear(); w.reread_selected(); run_batch_and_wait()
+assert w.batch_state == ["ok", "skipped", "ok"] and all(r["text"] in ("Dòng một", "có nghỉ.") for r in REQS if r["cmd"] == "tts"), (w.batch_state, REQS)
+w.batch_map = [0, 1, 2]; w._batch_row_note(2, ["đọc thêm “ten de” ở đầu"]); w._batch_row_note(0, ["im lặng 2.1s ở 0:01.0"]); pump()
+assert "Nghe lại" in w.batch_table.item(2, main.B_STATUS).text() and "(2)" in w.batch_pick_notes.text()
+w.select_noted(); assert w._picked_rows() == [0, 2]
+shot("batch_34")
+# a voice name that is not in the library stops the run before anything is read, and says which row
+w.voice_store.remove("vx"); w.refresh_voices(); n_err = len(errors); REQS.clear()
+w.start_batch(); pump()
+assert len(errors) == n_err + 1 and "vox KỂ chuyện" in errors[-1] and "dòng Excel 4" in errors[-1] and not REQS, errors[n_err:]
+del errors[n_err:]
+w.batch_voice_col.setCurrentIndex(0); w.batch_speed_col.setCurrentIndex(0); pump()
+assert w.batch_table.isColumnHidden(main.B_VOICE)
+w.batch_loudness.setCurrentIndex(0); w.set_dictionary([]); assert w.dict_buttons[0].text() == "📖 Từ điển phát âm"
+# VoxCPM2 page: settings, a voice from a description, clone, read
+w.go(main.PAGE_VOX); pump(); assert "Đã cài" in w.vox_status.text(), w.vox_status.text()
+w.vx_fields["num_step"].setValue(20); w.vx_fields["seed"].setValue(77); pump()
+assert storage.ConfigStore().load()["vx_num_step"] == 20
+w.vox_lang.setCurrentIndex(w.vox_lang.findData("es")); pump(); assert w.vox_text.toPlainText() == main.DESIGN_TEXT["es"]
+w.vox_desc.setPlainText("A warm old man"); REQS.clear(); w.vox_design(); wait_workers(60)
+assert REQS[-1]["cmd"] == "vox_tts" and REQS[-1]["instruct"] == "A warm old man" and REQS[-1]["audio"] is None and w.vox_save_btn.isEnabled()
+w.vox_name.setText("Ông kể chuyện"); w.vox_save(); wait_workers(60)
+vv = [v for v in vs.list() if v["provider"] == "VoxCPM2"]
+assert len(vv) == 1 and vv[0]["ref_text"] == main.DESIGN_TEXT["es"] and vv[0]["instruct"] == "" and vv[0]["design"] == "A warm old man", vv
+w.go(main.PAGE_TTS); assert w._voice_from_combo(w.tts_voice)["uid"] == vv[0]["uid"] and w.tts_model.currentText() == "openbmb/VoxCPM2"
+assert not w.ov_boxes["tts"].isHidden() and w.ov_boxes["tts"].tags.isHidden() and "thương mại" in w.ov_boxes["tts"].note.text()
+w.tts_text.setPlainText(""); w._insert_text("[pause 1s] "); assert w.tts_text.toPlainText() == "[pause 1s] "
+w.tts_text.setPlainText("Hola a todos. [pause 0.5s] Adiós."); w.tts_filename.setText("vox_doc"); REQS.clear(); w.start_tts(); wait_workers(60)
+sent = [r for r in REQS if r["cmd"] == "vox_tts"]
+assert len(sent) == 2 and sent[0]["seed"] == 77 and sent[0]["num_step"] == 20 and (out / "vox_doc.mp3").exists(), (sent, w.tts_result.text())
+w.go(main.PAGE_CLONE); w.clone_provider.buttons["VoxCPM2"].click(); pump()
+assert not w.clone_ov_box.isHidden() and "chất giọng" in w.clone_ref_text.placeholderText() and w.clone_language.findData("es") >= 0
+w.clone_name.setText("Vox clone"); w.clone_instruct.setText("calm, slow storytelling"); w.clone_ref_text.setPlainText(""); w.start_clone(); wait_workers(60)
+vv = [v for v in vs.list() if v["local_name"] == "Vox clone"]; assert vv and vv[0]["instruct"] == "calm, slow storytelling", vs.list()
+assert omni.voice_wav(vv[0]["provider_voice_id"]).is_file()
+if SHOTS: w.grab().save(str(SHOTS / "clone_vox.png"))
+w._vx_reset(); assert w.vx_fields["num_step"].value() == 10 and w.vx_fields["seed"].value() == 0
+omni.ENGINE.request = _real_request
+# smooth: a 3,000-row file with equal names must never freeze the window again (3.3 needed 80 s for one column change)
+xlb = tmp / "lon.xlsx"; wb = Workbook(); ws = wb.active; ws.append(["filename", "text", "nhom"])
+for i in range(3000): ws.append([f"{i + 1:04d}", "In the beginning God created the heaven and the earth. " * 3, "x"])
+wb.save(xlb); w.go(main.PAGE_BATCH); w._open_batch_file(str(xlb)); pump()
+def took(fn):
+    t0 = time.perf_counter(); fn(); app.processEvents(); return time.perf_counter() - t0
+slow = {"cột": took(lambda: w.batch_name_col.setCurrentIndex(3)), "tải lại": took(w._batch_load_tasks), "STT": took(lambda: w.batch_rows.setText("1-50"))}
+print("3,000 rows, seconds:", {k: round(v, 2) for k, v in slow.items()})
+assert max(slow.values()) < 5, slow
+assert w.batch_tasks[2999]["filename"] == "x_3000" and w.tile_total.value.text() == "50/3000"
+w.batch_rows.setText(""); w._open_batch_file(str(xl)); pump()
+
 # ================= 3.0: two looks (classic / Youwee), both modes, every page
 w.tts_voice.setCurrentIndex(w.tts_voice.findData("u2")); pump()
 w.tts_format.buttons["mp3"].click()
-PAGES = ["clone", "tts", "batch", "video", "omni", "settings", "usage", "update", "guide"]
+PAGES = ["clone", "tts", "batch", "video", "omni", "vox", "settings", "usage", "update", "guide"]
 overflow = []
 checked = {}
 def widest(root, n=6):

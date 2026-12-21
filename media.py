@@ -94,26 +94,47 @@ def merge_audio_files(parts: list[str], output_path: str) -> None:
         shutil.copyfile(parts[0], output_path)
         return
 
-    ffmpeg = find_ffmpeg()
-    if ffmpeg:
-        with tempfile.TemporaryDirectory(prefix="ttsmerge_") as td:
-            manifest = Path(td) / "concat.txt"
-            with manifest.open("w", encoding="utf-8") as f:
-                for part in parts:
-                    escaped = str(Path(part).resolve()).replace("\\", "/").replace("'", "'\\''")
-                    f.write(f"file '{escaped}'\n")
-            base = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "concat", "-safe", "0", "-i", str(manifest)]
-            for codec in (["-c", "copy"], ["-c:a", "libmp3lame", "-b:a", "192k"]):
-                proc = _run(base + codec + [output_path])
-                if proc.returncode == 0 and Path(output_path).exists() and Path(output_path).stat().st_size > 0:
-                    return
+    from quality import mp3_params
 
+    ffmpeg = find_ffmpeg()
+    kinds = {mp3_params(p) for p in parts}
+    if ffmpeg and len(kinds) > 1:
+        # voices of different providers (24 / 44.1 / 48 kHz): bring all to one format, a plain copy would play
+        # some parts at the wrong speed
+        rate = max((k[0] for k in kinds if k), default=44100)
+        with tempfile.TemporaryDirectory(prefix="ttsmix_") as td:
+            same = []
+            for i, part in enumerate(parts):
+                same.append(str(Path(td) / f"{i:05d}.mp3"))
+                _convert(part, same[-1], ["-ac", "1", "-ar", str(rate), "-c:a", "libmp3lame", "-b:a", "192k" if
+                                          rate >= 32000 else "160k"], "gộp được các đoạn")
+            if not _concat(ffmpeg, same, output_path):
+                raise RuntimeError("ffmpeg không gộp được các file âm thanh.")
+        return
+    if ffmpeg:
+        if _concat(ffmpeg, parts, output_path):
+            return
     # Last resort: MP3 is frame based, plain byte concat plays in most players.
     with open(output_path, "wb") as out:
         for part in parts:
             with open(part, "rb") as src:
                 shutil.copyfileobj(src, out)
+
+
+def _concat(ffmpeg: str, parts: list[str], output_path: str) -> bool:
+    with tempfile.TemporaryDirectory(prefix="ttsmerge_") as td:
+        manifest = Path(td) / "concat.txt"
+        with manifest.open("w", encoding="utf-8") as f:
+            for part in parts:
+                escaped = str(Path(part).resolve()).replace("\\", "/").replace("'", "'\\''")
+                f.write(f"file '{escaped}'\n")
+        base = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(manifest)]
+        for codec in (["-c", "copy"], ["-c:a", "libmp3lame", "-b:a", "192k"]):
+            proc = _run(base + codec + [output_path])
+            if proc.returncode == 0 and Path(output_path).exists() and Path(output_path).stat().st_size > 0:
+                return True
+    return False
 
 
 def _convert(src: str, dst: str, args: list[str], what: str) -> None:
@@ -132,7 +153,31 @@ def to_wav(src: str, dst: str, rate: int = 24000) -> None:
 
 
 def wav_to_mp3(src: str, dst: str) -> None:
-    _convert(src, dst, ["-c:a", "libmp3lame", "-b:a", "160k"], "tạo được MP3")
+    with wave.open(str(src), "rb") as wf:
+        rate = wf.getframerate()
+    _convert(src, dst, ["-c:a", "libmp3lame", "-b:a", "160k" if rate < 32000 else "192k"], "tạo được MP3")
+
+
+def change_tempo(wav: str, speed: float) -> None:
+    """Faster / slower without changing the pitch, in place (16-bit WAV)."""
+    tmp = str(wav)[:-4] + ".tempo.wav"
+    try:
+        _convert(wav, tmp, ["-af", f"atempo={speed:.3f}", "-c:a", "pcm_s16le"], "đổi được tốc độ")
+        os.replace(tmp, wav)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def read_comment(path: str) -> str:
+    """The "comment" metadata of a media file ('' when there is none)."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return ""
+    try:
+        m = re.search(r"^\s*comment\s*:\s*(.+)$", _run([ffmpeg, "-hide_banner", "-i", str(path)], timeout=30).stderr, re.M)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return m.group(1).strip() if m else ""
 
 
 def _hex_to_ffmpeg_color(color: str) -> str:
@@ -151,6 +196,7 @@ def make_video(
     bg_color: str = "#000000",
     progress: Callable[[float], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    comment: str = "",
 ) -> str:
     """Still image (or solid colour) + audio -> H.264/AAC MP4."""
     ffmpeg = find_ffmpeg()
@@ -195,6 +241,7 @@ def make_video(
         "-c:v", "copy",
         "-c:a", "aac", "-b:a", "160k", "-ar", "44100",
         "-shortest", *(["-t", f"{duration:.3f}"] if duration > 0 else []),
+        *(["-metadata", f"comment={comment}"] if comment else []),
         "-movflags", "+faststart",
         "-progress", "pipe:1",
         str(output_path),
@@ -221,8 +268,10 @@ def make_video(
     finally:
         if proc.poll() is None:
             proc.kill()
+        err = proc.stderr.read()
+        proc.stdout.close()
+        proc.stderr.close()
         shutil.rmtree(workdir, ignore_errors=True)
-    err = proc.stderr.read() if proc.stderr else ""
     if proc.returncode != 0 or not Path(output_path).exists():
         raise RuntimeError("ffmpeg lỗi khi tạo MP4: " + (err.strip()[-600:] or f"mã {proc.returncode}"))
     if progress:
