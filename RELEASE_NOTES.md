@@ -10,6 +10,7 @@
 - **🎤 Cột giọng / ⚡ cột tốc độ** trong Excel: mỗi dòng một nhân vật.
 - **⏸ `[pause 1.5s]`**, `[slow]…[/slow]`, `[fast]…[/fast]` trong văn bản và Excel, dùng được với mọi giọng.
 - **🎲 Seed** cho OmniVoice và VoxCPM2: đọc lại ra đúng bản đã ưng (số seed ghi trong Nhật ký).
+- **⏸ Khoảng nghỉ giữa câu** cho VoxCPM2 (cài riêng ở trang 💎 VoxCPM2, không ảnh hưởng OmniVoice).
 - Khoảng nghỉ giữa câu: thêm mục **sang đoạn mới**, và nghe đúng bằng số giây đã đặt (trước đây dài hơn tới 0,2 giây).
 
 ### Mượt hơn

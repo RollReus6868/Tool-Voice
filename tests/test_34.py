@@ -401,6 +401,20 @@ class LocalPiecesTests(unittest.TestCase):
             inner = loud[loud.index(True):len(loud) - loud[::-1].index(True)]
             self.assertAlmostEqual(inner.count(False) / 100, pause, delta=.05)
 
+    def test_voxcpm_has_its_own_pauses(self):
+        cfg = {"ov_pause_enabled": True, "ov_pause_period": 2.0, "vx_pause_comma": 0.6}
+        o = omni.vox_options(cfg)
+        self.assertEqual((o["pause_enabled"], o["pause_period"], o["pause_comma"]), (False, 0.5, 0.6))
+        o = omni.vox_options({**cfg, "vx_pause_enabled": True})
+        p = providers.build_provider("VoxCPM2", {}, {"word_timings": False})
+        vid = p.clone_voice(self.sample, "x")
+        self.reqs.clear()
+        out = str(TMP / "vox_pause.mp3")
+        p.synthesize("Gold, pearls. Silk.", vid, out, options=o)
+        self.assertEqual([r["text"] for r in self.reqs if r["cmd"] == "vox_tts"], ["Gold,", "pearls.", "Silk."])
+        # fake engine: max(0.4, …) s per piece at 48 kHz + 0.6 after "," + 0.5 after "."
+        self.assertAlmostEqual(media.probe_duration(out), 1.2 + 0.6 + 0.5, delta=.12)
+
     def test_seed_travels_only_when_set(self):
         self.assertNotIn("seed", omni.tts_request("a", "o", options=omni.gen_options({})))
         self.assertEqual(omni.tts_request("a", "o", options=omni.gen_options({"ov_seed": 5}))["seed"], 5)

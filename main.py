@@ -1441,37 +1441,7 @@ class MainWindow(VoxPageMixin, QMainWindow):
         gen.add(gr)
         left.addWidget(gen)
 
-        # ---- Khoảng nghỉ giữa câu (app side: one request per piece + silence after its mark)
-        pau = Card("⏸  Khoảng nghỉ giữa câu", "teal",
-                   "Model tự đọc liền các câu ngắn (“Gold. pearls. silk.”). Bật mục này để app đọc từng cụm rồi chèn "
-                   "đúng chừng ấy giây lặng sau mỗi dấu câu NẰM GIỮA đoạn — cuối đoạn không thêm. Đặt 0 = không ngắt "
-                   "ở dấu đó. Đoạn có nhiều dấu câu sẽ đọc lâu hơn (mỗi cụm là một lần tạo). Dùng cho cả OmniVoice và VoxCPM2.")
-        c = QCheckBox("⏸ Bật khoảng nghỉ theo dấu câu")
-        c.setToolTip("Không áp dụng khi đặt Thời lượng (s) > 0.")
-        self.ov_fields["pause_enabled"] = c
-        pau.add(c)
-        pg = QGridLayout()
-        pg.setHorizontalSpacing(10)
-        pg.setVerticalSpacing(8)
-        marks = [("pause_comma", "Dấu phẩy  ,"), ("pause_semicolon", "Chấm phẩy, hai chấm  ; :"),
-                 ("pause_period", "Dấu chấm, hỏi, than  . ? !"), ("pause_ellipsis", "Ba chấm  … ..."), ("pause_paragraph", "Sang đoạn mới (cách 1 dòng trống)")]
-        for i, (key, text) in enumerate(marks):
-            w = QDoubleSpinBox()
-            w.setRange(0.0, 5.0)
-            w.setSingleStep(0.05)
-            w.setDecimals(2)
-            w.setSuffix(" giây")
-            w.setToolTip(f"Mặc định {omni.PAUSE_DEFAULTS[key]:g} giây. 0 = không ngắt ở dấu này. Khoảng lặng tự nhiên ở hai "
-                         "đầu mỗi cụm đã được tính vào, nên nghe đúng bằng số này.")
-            pg.addWidget(label(text, role="field"), i, 0)
-            pg.addWidget(w, i, 1)
-            self.ov_fields[key] = w
-        pg.setColumnStretch(1, 1)
-        pau.add(pg)
-        pr = QHBoxLayout()
-        pr.addWidget(button("↺ Về mặc định", size="small", tint="amber", slot=lambda: self._ov_reset(pause=True)))
-        pr.addStretch()
-        pau.add(pr)
+        pau = self._pause_card(self.ov_fields, lambda: self._ov_reset(pause=True), "OmniVoice")
         left.addWidget(pau)
         left.addStretch()
         lw = QWidget()
@@ -1584,6 +1554,43 @@ class MainWindow(VoxPageMixin, QMainWindow):
         w = self.ov_fields[key]
         value = w.isChecked() if isinstance(w, QCheckBox) else w.value()
         self.config = self.config_store.save({f"ov_{key}": value})
+
+    def _pause_card(self, fields: dict, reset, model: str) -> Card:
+        """"Khoảng nghỉ giữa câu" (app side: one request per piece + silence after its mark). Its widgets go into
+        `fields` under the pause_* names, so the page saves them with its own prefix (ov_ / vx_)."""
+        pau = Card("⏸  Khoảng nghỉ giữa câu", "teal",
+                   f"{model} có thể đọc liền các câu ngắn (“Gold. pearls. silk.”). Bật mục này để app đọc từng cụm rồi chèn "
+                   "đúng chừng ấy giây lặng sau mỗi dấu câu NẰM GIỮA đoạn — cuối đoạn không thêm. Đặt 0 = không ngắt "
+                   f"ở dấu đó. Đoạn có nhiều dấu câu sẽ đọc lâu hơn (mỗi cụm là một lần tạo). Chỉ áp dụng cho giọng {model}.")
+        c = QCheckBox("⏸ Bật khoảng nghỉ theo dấu câu")
+        if model == "OmniVoice":
+            c.setToolTip("Không áp dụng khi đặt Thời lượng (s) > 0.")
+        fields["pause_enabled"] = c
+        pau.add(c)
+        pg = QGridLayout()
+        pg.setHorizontalSpacing(10)
+        pg.setVerticalSpacing(8)
+        marks = [("pause_comma", "Dấu phẩy  ,"), ("pause_semicolon", "Chấm phẩy, hai chấm  ; :"),
+                 ("pause_period", "Dấu chấm, hỏi, than  . ? !"), ("pause_ellipsis", "Ba chấm  … ..."),
+                 ("pause_paragraph", "Sang đoạn mới (cách 1 dòng trống)")]
+        for i, (key, text) in enumerate(marks):
+            w = QDoubleSpinBox()
+            w.setRange(0.0, 5.0)
+            w.setSingleStep(0.05)
+            w.setDecimals(2)
+            w.setSuffix(" giây")
+            w.setToolTip(f"Mặc định {omni.PAUSE_DEFAULTS[key]:g} giây. 0 = không ngắt ở dấu này. Khoảng lặng tự nhiên ở hai "
+                         "đầu mỗi cụm đã được tính vào, nên nghe đúng bằng số này.")
+            pg.addWidget(label(text, role="field"), i, 0)
+            pg.addWidget(w, i, 1)
+            fields[key] = w
+        pg.setColumnStretch(1, 1)
+        pau.add(pg)
+        pr = QHBoxLayout()
+        pr.addWidget(button("↺ Về mặc định", size="small", tint="amber", slot=reset))
+        pr.addStretch()
+        pau.add(pr)
+        return pau
 
     def _ov_reset(self, pause: bool = False):
         """Each card resets only its own settings."""

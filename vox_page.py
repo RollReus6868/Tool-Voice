@@ -69,8 +69,7 @@ class VoxPageMixin:
         eng.add(label("📜 " + LICENSE_NOTE["VoxCPM2"] + " Vẫn cần quyền của chủ giọng khi clone.", role="hint", wrap=True))
         left.addWidget(eng)
 
-        gen = Card("🎛  Thông số tạo giọng", "blue", "Áp dụng cho mọi lần đọc bằng giọng VoxCPM2. Khoảng nghỉ theo dấu câu "
-                                                     "dùng chung với thẻ ⏸ ở trang OmniVoice.")
+        gen = Card("🎛  Thông số tạo giọng", "blue", "Áp dụng cho mọi lần đọc bằng giọng VoxCPM2.")
         gg = QGridLayout()
         gg.setHorizontalSpacing(10)
         gg.setVerticalSpacing(8)
@@ -101,6 +100,7 @@ class VoxPageMixin:
         gr.addStretch()
         gen.add(gr)
         left.addWidget(gen)
+        left.addWidget(self._pause_card(self.vx_fields, lambda: self._vx_reset(pause=True), "VoxCPM2"))
         left.addStretch()
         lw = QWidget()
         lw.setLayout(left)
@@ -197,10 +197,12 @@ class VoxPageMixin:
         w = self.vx_fields[key]
         self.config = self.config_store.save({f"vx_{key}": w.isChecked() if isinstance(w, QCheckBox) else w.value()})
 
-    def _vx_reset(self):
-        self.config = self.config_store.save({f"vx_{k}": v for k, v in omni.VOX_DEFAULTS.items()})
+    def _vx_reset(self, pause: bool = False):
+        """Each card resets only its own settings."""
+        self.config = self.config_store.save({f"vx_{k}": v for k, v in omni.VOX_DEFAULTS.items()
+                                              if (k in omni.PAUSE_DEFAULTS) == pause})
         self._vx_load_fields()
-        self.log("↺ Thông số VoxCPM2 đã về mặc định.")
+        self.log("↺ Khoảng nghỉ giữa câu của VoxCPM2 đã về mặc định." if pause else "↺ Thông số VoxCPM2 đã về mặc định.")
 
     def _vox_model(self) -> str:
         return (self.config.get("model_VoxCPM2") or "").strip() or omni.VOX_MODEL

@@ -107,6 +107,7 @@ Mẫu tốt: 1 người nói, rõ, không nhạc nền, không vang. Chỉ clone
 ### VoxCPM2 (miễn phí, chạy trên máy, dùng thương mại được)
 - **Cài**: trang 💎 VoxCPM2 → **⬇ Cài đặt VoxCPM2**. Đã có bộ máy OmniVoice thì chỉ thêm vài thư viện nhỏ (khoảng 1 phút, không đổi phiên bản thư viện nào của OmniVoice); chưa có thì app cài bộ máy chung trước. Model khoảng 5 GB tải ở lần đọc đầu.
 - **Máy**: nên có card NVIDIA khoảng 8 GB VRAM. App chỉ giữ một model trong bộ nhớ, đổi giữa OmniVoice và VoxCPM2 phải nạp lại; chạy hàng loạt thì các dòng cùng model được đọc liền nhau.
+- **⏸ Khoảng nghỉ giữa câu**: thẻ riêng ở trang VoxCPM2 (số giây riêng, độc lập với OmniVoice), cách dùng như bên OmniVoice.
 - **Clone**: có lời thoại mẫu → giống nhất; để trống → chỉ mượn chất giọng, có thể thêm phong cách bằng tiếng Anh.
 - **Gỡ**: **🗑 Gỡ** ở trang VoxCPM2 chỉ xóa VoxCPM2; gỡ bộ máy ở trang OmniVoice xóa cả hai.
 - VoxCPM2 do OpenBMB phát triển, Apache-2.0: https://github.com/OpenBMB/VoxCPM

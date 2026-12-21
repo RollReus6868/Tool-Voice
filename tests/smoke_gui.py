@@ -558,7 +558,15 @@ w.clone_name.setText("Vox clone"); w.clone_instruct.setText("calm, slow storytel
 vv = [v for v in vs.list() if v["local_name"] == "Vox clone"]; assert vv and vv[0]["instruct"] == "calm, slow storytelling", vs.list()
 assert omni.voice_wav(vv[0]["provider_voice_id"]).is_file()
 if SHOTS: w.grab().save(str(SHOTS / "clone_vox.png"))
+w.go(main.PAGE_VOX); w.vx_fields["pause_enabled"].setChecked(True); w.vx_fields["pause_period"].setValue(0.9); pump()
+cfg = storage.ConfigStore().load(); assert cfg["vx_pause_enabled"] is True and cfg["vx_pause_period"] == 0.9 and not cfg.get("ov_pause_enabled")
+omni.ENGINE.request = _spy; REQS.clear(); w.go(main.PAGE_TTS); w.tts_voice.setCurrentIndex(w.tts_voice.findData(vv[0]["uid"])); pump()
+w.tts_text.setPlainText("Uno. Dos."); w.tts_filename.setText("vox_pausa"); w.start_tts(); wait_workers(60)
+assert [r["text"] for r in REQS if r["cmd"] == "vox_tts"] == ["Uno.", "Dos."], REQS
+omni.ENGINE.request = _real_request
 w._vx_reset(); assert w.vx_fields["num_step"].value() == 10 and w.vx_fields["seed"].value() == 0
+assert w.vx_fields["pause_period"].value() == 0.9                      # each card resets only its own settings
+w._vx_reset(pause=True); assert not w.vx_fields["pause_enabled"].isChecked() and w.vx_fields["pause_period"].value() == 0.5
 omni.ENGINE.request = _real_request
 # smooth: a 3,000-row file with equal names must never freeze the window again (3.3 needed 80 s for one column change)
 xlb = tmp / "lon.xlsx"; wb = Workbook(); ws = wb.active; ws.append(["filename", "text", "nhom"])

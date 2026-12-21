@@ -171,7 +171,7 @@ PAUSE_DEFAULTS = {          # "Khoảng nghỉ giữa câu" (app side, seconds o
 EXTRA_DEFAULTS = {"duration": 0.0, "normalize_text": False, "seed": 0, **PAUSE_DEFAULTS}   # not generation-config fields
 ALL_DEFAULTS = {**GEN_DEFAULTS, **EXTRA_DEFAULTS}
 # VoxCPM2 settings, saved as "vx_<name>" (defaults of voxcpm 2.0.3)
-VOX_DEFAULTS = {"num_step": 10, "guidance_scale": 2.0, "normalize_text": False, "seed": 0}
+VOX_DEFAULTS = {"num_step": 10, "guidance_scale": 2.0, "normalize_text": False, "seed": 0, **PAUSE_DEFAULTS}
 VOX_LANGS = [("Tự động nhận diện", ""), ("English", "en"), ("Español", "es"), ("Tiếng Việt", "vi"),
              ("中文 (Chinese)", "zh"), ("日本語 (Japanese)", "ja"), ("한국어 (Korean)", "ko"), ("Français", "fr"),
              ("Deutsch", "de"), ("Português", "pt"), ("Italiano", "it"), ("Русский", "ru"),
@@ -239,9 +239,8 @@ def _split_marks(text: str, options: dict) -> list[tuple[str, float]]:
 
 
 def vox_options(config: dict) -> dict:
-    """VoxCPM2's settings; the pauses at punctuation are shared with OmniVoice."""
-    pauses = {k: v for k, v in gen_options(config).items() if k in PAUSE_DEFAULTS}
-    return {**gen_options(config, VOX_DEFAULTS, "vx_"), **pauses}
+    """VoxCPM2's settings, pauses at punctuation included (its own: the two models pause differently by themselves)."""
+    return gen_options(config, VOX_DEFAULTS, "vx_")
 
 
 def gen_options(config: dict, defaults: dict | None = None, prefix: str = "ov_") -> dict:
